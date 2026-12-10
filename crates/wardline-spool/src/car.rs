@@ -159,6 +159,54 @@ pub fn read_car(data: &[u8]) -> Result<CarFile, WardlineError> {
     Ok(CarFile { version, root_cids, blocks })
 }
 
+/// Serialize a single CARv1 block record: `varint(cid_len + block_len) || cid || block`.
+pub fn encode_record(cid: &[u8], block: &[u8]) -> Vec<u8> {
+    let mut out = varint_encode((cid.len() + block.len()) as u64);
+    out.extend_from_slice(cid);
+    out.extend_from_slice(block);
+    out
+}
+
+/// Serialize just the CARv1 header section: `varint(len) || dag-cbor header`.
+pub fn encode_header_section(root_cid_bytes: &[u8]) -> Vec<u8> {
+    let header = encode_header(root_cid_bytes);
+    let mut out = varint_encode(header.len() as u64);
+    out.extend_from_slice(&header);
+    out
+}
+
+/// Append-only CARv1 writer. The header is written once at creation; subsequent blocks are
+/// appended in O(1) without rewriting the file. The header root is the first block's CID
+/// (the chain genesis); `rewrite_with_root` is used at finalization time to produce the
+/// bundling copy rooted at the chain tip.
+pub struct CarWriter {
+    path: std::path::PathBuf,
+    initialized: bool,
+}
+
+impl CarWriter {
+    pub fn new(path: std::path::PathBuf) -> Self {
+        Self { path, initialized: false }
+    }
+
+    /// Append one block, creating the file (with header) on first use.
+    pub async fn append_block(&mut self, cid: &[u8], block: &[u8]) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        if !self.initialized {
+            // fresh file: header (rooted at this first block) + first record, truncating any stale file
+            let mut bytes = encode_header_section(cid);
+            bytes.extend_from_slice(&encode_record(cid, block));
+            tokio::fs::write(&self.path, &bytes).await?;
+            self.initialized = true;
+            return Ok(());
+        }
+        let mut file = tokio::fs::OpenOptions::new().append(true).open(&self.path).await?;
+        file.write_all(&encode_record(cid, block)).await?;
+        file.flush().await?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

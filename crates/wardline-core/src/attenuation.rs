@@ -28,6 +28,8 @@ pub struct UcanToken {
     pub nnc: Option<String>,
     #[serde(default)]
     pub att: Vec<Capability>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fct: BTreeMap<String, Value>,
     #[serde(default)]
     pub prf: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -35,13 +37,25 @@ pub struct UcanToken {
 }
 
 impl UcanToken {
-    /// Canonical signing bytes: compact JSON of the token with sorted keys and no `sig` field.
+    /// Canonical signing bytes: canonical JSON (recursively sorted keys, no whitespace) of the
+    /// token with the `sig` field removed. Deterministic regardless of serde_json feature flags.
     pub fn canonical_bytes(&self) -> Vec<u8> {
+        self.signing_bytes()
+    }
+
+    /// Canonical serialization of the token without its signature. This is the exact byte string
+    /// that is signed and hashed for the CID.
+    pub fn signing_bytes(&self) -> Vec<u8> {
         let mut t = self.clone();
         t.sig = String::new();
-        // serde_json without the `preserve_order` feature sorts object keys (BTreeMap-backed),
-        // which makes this encoding canonical and deterministic.
-        serde_json::to_vec(&t).expect("token serialization is infallible")
+        let value = serde_json::to_value(&t).expect("token serialization is infallible");
+        crate::cidutil::canonical_json_bytes(&value)
+    }
+
+    /// CIDv1 (raw codec, sha2-256) of the canonical token bytes. Excludes the signature, so a
+    /// token's CID is stable before and after signing.
+    pub fn compute_cid(&self) -> String {
+        self.cid()
     }
 
     /// CIDv1 (raw codec, sha2-256) of the canonical token bytes. Excludes the signature, so a
@@ -251,6 +265,18 @@ pub fn verify_delegation_hop(parent: &UcanToken, child: &UcanToken) -> Result<()
     Ok(())
 }
 
+/// Find the first capability in the token's `att` that grants the requested with/can pair.
+pub fn find_granting_capability<'a>(
+    token: &'a UcanToken,
+    with: &str,
+    can: &str,
+) -> Option<&'a Capability> {
+    token
+        .att
+        .iter()
+        .find(|cap| ability_covers(&cap.can, can) && resource_contained(&cap.with, with).unwrap_or(false))
+}
+
 /// Check that a token's own `att` grants the requested capability (with/can pair).
 pub fn capability_granted(token: &UcanToken, with: &str, can: &str) -> Result<(), WardlineError> {
     let granted = token.att.iter().any(|cap| {
@@ -293,6 +319,7 @@ mod tests {
             exp,
             nnc: None,
             att,
+            fct: BTreeMap::new(),
             prf: vec![],
             sig: String::new(),
         }

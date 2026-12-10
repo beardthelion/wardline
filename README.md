@@ -96,7 +96,7 @@ cargo run -p wardline-proxy
 | --- | --- | --- |
 | `WARDLINE_PORT` | `8080` | listen port |
 | `WARDLINE_ROOT_DIDS` | — (required) | comma-separated pinned root operator `did:key`s |
-| `WARDLINE_OPERATOR_KEY` | generated | hex ed25519 seed used to sign receipts |
+| `WARDLINE_PROXY_KEY_HEX` | generated | hex ed25519 seed used to sign receipts (`WARDLINE_OPERATOR_KEY` accepted for compat) |
 | `WARDLINE_SPOOL_ADDR` | `127.0.0.1:7745` | spooler TCP address |
 
 **wardline-spool**
@@ -108,6 +108,7 @@ cargo run -p wardline-proxy
 | `WARDLINE_SPOOL_UDS` | — | unix domain socket path (takes precedence over TCP) |
 | `WARDLINE_SPOOL_KEY` | generated | hex ed25519 seed for ANS-104 signing |
 | `WARDLINE_BUNDLER_URL` | — (dry-run) | bundler endpoint; unset writes `.ans104` files locally |
+| `WARDLINE_TRUSTED_PROXY_DIDS` | — (accept all valid) | comma-separated proxy DIDs whose receipt signatures are accepted |
 
 ### Endpoints
 
@@ -115,6 +116,56 @@ cargo run -p wardline-proxy
 - `POST /revoke` — `{ revocation, target_token, prf_tokens }`
 - `POST /epoch` — `{ did, epoch, ts, sig }` (signed by the operator DID)
 - `GET /health` — CRL sync freshness, epoch watermarks, spooler connectivity
+
+## CLI: `wardline`
+
+```sh
+# generate a keypair (prints did + hex seed, or writes json with --out)
+wardline keygen --out operator.key.json
+
+# mint a signed ucan (cid printed to stderr)
+wardline mint \
+  --iss-key operator.key.json \
+  --aud did:key:z6MkWorker... \
+  --with fs://workspace/myrepo/src/ \
+  --can fs/read \
+  --nb '{"allow_ext":["rs"],"max_bytes":65536}' \
+  --ttl 3600 \
+  --epoch 14
+
+# revoke a token by cid (root operators can revoke without a proof bundle)
+wardline revoke --proxy http://127.0.0.1:8080 \
+  --iss-key operator.key.json \
+  --cid bafyrei... --reason "key compromise"
+
+# bump an epoch watermark
+wardline bump-epoch --proxy http://127.0.0.1:8080 \
+  --iss-key operator.key.json \
+  --target-did did:key:z6MkOperator... --min-epoch 15
+
+# verify a provenance car: hash links, receipt signatures, and the ans-104 bundle
+wardline verify-car spool/<session>.car --ans104 spool/<session>.ans104 --proxy-did did:key:z6MkProxy...
+```
+
+`--iss-key` accepts a raw 64-char hex seed, a file containing raw hex, or a `keygen --out` json file.
+
+## Hardening notes
+
+- UCAN signing and CID computation use recursive canonical JSON (keys sorted at every depth),
+  so nested caveats and facts cannot produce divergent signatures or CIDs.
+- `net://` URIs are parsed by one strict shared parser in both attenuation verification and the
+  SSRF guard: userinfo (`host@evil.com`), query strings, fragments, empty hosts, and `..`
+  segments are rejected, and subsumption requires exact `(scheme, host, port)` equality.
+- `POST /epoch` requires a `SignedEpochUpdate` (`iss`, `target_did`, `min_epoch`, `ts`, `sig`):
+  the signature must verify against `iss`, `iss` must be the target DID or a pinned root, the
+  timestamp must be within 60s skew, and monotonic downgrades are rejected.
+- Runtime caveats are enforced at invocation time: `allow_ext`/`deny_glob`/`max_bytes` for `fs`,
+  `branch_prefix`/`no_force`/`require_signed` for `git`, and `max_resp_kb` as a hard streaming
+  byte ceiling for egress responses.
+- Receipts are signed by the proxy operator key (DID in `signer_did`) and chain-linked; the
+  spooler verifies signatures (optionally restricted to `WARDLINE_TRUSTED_PROXY_DIDS`) and
+  `prev_cid` continuity, appending blocks to the session CAR in O(1). At finalization the CAR is
+  rewritten once with the chain tip as the header root and packaged into the ANS-104 bundle.
 
 ## Development
 

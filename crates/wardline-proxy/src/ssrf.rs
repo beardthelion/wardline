@@ -113,6 +113,79 @@ pub fn pinned_client(host: &str, addr: SocketAddr) -> Result<reqwest::Client, Ss
         .map_err(|e| SsrfError::InvalidUrl(format!("client build failed: {e}")))
 }
 
+pub struct PinnedFetchResult {
+    pub status: u16,
+    pub body: bytes::Bytes,
+    pub truncated: bool,
+    pub pinned_addr: SocketAddr,
+}
+
+/// Map a validated `net://` capability URI plus a request path into an http(s) URL.
+/// Uses the shared strict parser from wardline-core, so userinfo/query/fragment smuggling
+/// and traversal are rejected before a URL is ever constructed.
+pub fn map_net_uri_to_url(
+    parsed: &wardline_core::ParsedNetUri,
+    request_path: &str,
+    default_port: u16,
+) -> Result<(url::Url, String, u16), SsrfError> {
+    let port = parsed.port.unwrap_or(default_port);
+    let path = request_path.trim_start_matches('/');
+    if path.split('/').any(|seg| seg == "..") {
+        return Err(SsrfError::InvalidUrl("path traversal in request path".into()));
+    }
+    if path.contains('@') || path.contains('?') || path.contains('#') {
+        return Err(SsrfError::InvalidUrl("smuggling characters in request path".into()));
+    }
+    let url_str = format!("{}://{}:{port}/{path}", parsed.scheme, parsed.host);
+    let url = url::Url::parse(&url_str).map_err(|e| SsrfError::InvalidUrl(e.to_string()))?;
+    if url.host_str() != Some(parsed.host.as_str()) {
+        return Err(SsrfError::InvalidUrl("url host mismatch after parse".into()));
+    }
+    Ok((url, parsed.host.clone(), port))
+}
+
+/// Fetch a URL through the SSRF guard: resolve + classify + pin the socket, disable redirects,
+/// and stream the response body with a hard byte ceiling so oversized responses are aborted
+/// before they are fully buffered in memory.
+pub async fn fetch_pinned(
+    parsed: &wardline_core::ParsedNetUri,
+    request_path: &str,
+    default_port: u16,
+    max_bytes: u64,
+) -> Result<PinnedFetchResult, SsrfError> {
+    use futures_util::StreamExt;
+
+    let (url, host, port) = map_net_uri_to_url(parsed, request_path, default_port)?;
+    let addr = resolve_public(&host, port).await?;
+    let client = pinned_client(&host, addr)?;
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| SsrfError::InvalidUrl(format!("egress failed: {e}")))?;
+    let status = resp.status().as_u16();
+
+    let mut body = Vec::new();
+    let mut truncated = false;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| SsrfError::InvalidUrl(format!("body read failed: {e}")))?;
+        let remaining = max_bytes.saturating_sub(body.len() as u64) as usize;
+        if chunk.len() as u64 > remaining as u64 {
+            body.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break; // hard ceiling: abort before buffering the rest
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(PinnedFetchResult {
+        status,
+        body: bytes::Bytes::from(body),
+        truncated,
+        pinned_addr: addr,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

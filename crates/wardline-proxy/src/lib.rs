@@ -1,5 +1,6 @@
 //! wardline-proxy: synchronous HTTP/MCP boundary enforcement and SSRF egress proxy.
 
+pub mod caveats;
 pub mod receipt;
 pub mod ssrf;
 
@@ -19,13 +20,14 @@ use sha2::{Digest, Sha256};
 
 use wardline_core::chain::{collect_ancestry, verify_chain, verify_pop_signature};
 use wardline_core::revocation::{
-    verify_revocation_authorization, RevocationStore, SignedRevocation,
+    verify_epoch_update, verify_revocation_authorization, RevocationStore, SignedEpochUpdate,
+    SignedRevocation,
 };
-use wardline_core::{capability_granted, WardlineError};
+use wardline_core::{capability_granted, find_granting_capability, WardlineError};
 use wardline_core::UcanToken;
 
 use receipt::{ReceiptEmitter, SessionTracker, ToolReceipt};
-use ssrf::{pinned_client, resolve_public};
+use ssrf::fetch_pinned;
 
 pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).expect("system clock before epoch").as_secs()
@@ -94,17 +96,13 @@ pub struct InvokeCapability {
 #[derive(Debug, Deserialize)]
 pub struct RevokeRequest {
     pub revocation: SignedRevocation,
-    pub target_token: UcanToken,
+    /// The revoked token plus its proof bundle enables full ancestry verification. When absent,
+    /// only revocations signed by a pinned root operator are accepted (roots are axiomatic
+    /// ancestors of every valid chain in the system).
+    #[serde(default)]
+    pub target_token: Option<UcanToken>,
     #[serde(default)]
     pub prf_tokens: Vec<UcanToken>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct EpochRequest {
-    pub did: String,
-    pub epoch: u64,
-    pub ts: u64,
-    pub sig: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -141,8 +139,20 @@ async fn revoke_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<RevokeRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
-    verify_revocation_authorization(&req.revocation, &req.target_token, &req.prf_tokens)
-        .map_err(|e| err_response(wardline_status(&e), e))?;
+    match &req.target_token {
+        Some(target) => verify_revocation_authorization(&req.revocation, target, &req.prf_tokens)
+            .map_err(|e| err_response(wardline_status(&e), e))?,
+        None => {
+            wardline_core::revocation::verify_revocation_signature(&req.revocation)
+                .map_err(|e| err_response(wardline_status(&e), e))?;
+            if !state.root_dids.contains(&req.revocation.iss) {
+                return Err(err_response(
+                    StatusCode::FORBIDDEN,
+                    "revocation without a proof bundle must be signed by a pinned root operator",
+                ));
+            }
+        }
+    }
     state.store.revoke(&req.revocation.revoke_cid);
     state.store.note_sync(now_secs());
     Ok(Json(json!({ "status": "revoked", "cid": req.revocation.revoke_cid })))
@@ -150,41 +160,26 @@ async fn revoke_handler(
 
 async fn epoch_handler(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<EpochRequest>,
+    Json(update): Json<SignedEpochUpdate>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
-    // epoch updates must be signed by a pinned root operator DID over the canonical payload
-    verify_epoch_signature(&req).map_err(|e| err_response(wardline_status(&e), e))?;
-    if !state.root_dids.contains(&req.did) {
-        return Err(err_response(
-            StatusCode::FORBIDDEN,
-            format!("{} is not a pinned root operator DID", req.did),
-        ));
-    }
-    state.store.bump_epoch(&req.did, req.epoch);
+    // 401 for invalid signatures / stale timestamps, 403 for unauthorized issuers / downgrades
+    verify_epoch_update(&update, &state.root_dids, now_secs(), 60).map_err(|e| {
+        let status = match &e {
+            WardlineError::InvalidSignature(_) | WardlineError::InvalidTime(_) => StatusCode::UNAUTHORIZED,
+            _ => StatusCode::FORBIDDEN,
+        };
+        err_response(status, e)
+    })?;
+    state
+        .store
+        .bump_epoch(&update.target_did, update.min_epoch)
+        .map_err(|e| err_response(StatusCode::FORBIDDEN, e))?;
     state.store.note_sync(now_secs());
-    Ok(Json(json!({ "status": "epoch_updated", "did": req.did, "epoch": req.epoch })))
-}
-
-fn epoch_message(did: &str, epoch: u64, ts: u64) -> Vec<u8> {
-    format!("wardline-epoch-v1\n{did}\n{epoch}\n{ts}").into_bytes()
-}
-
-fn verify_epoch_signature(req: &EpochRequest) -> Result<(), WardlineError> {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use base64::Engine;
-    use ed25519_dalek::{Signature, Verifier};
-    use wardline_core::chain::did_key_to_verifying_key;
-
-    let key = did_key_to_verifying_key(&req.did)?;
-    let raw = URL_SAFE_NO_PAD
-        .decode(&req.sig)
-        .map_err(|e| WardlineError::InvalidSignature(format!("bad base64url: {e}")))?;
-    let arr: [u8; 64] = raw
-        .try_into()
-        .map_err(|_| WardlineError::InvalidSignature("signature must be 64 bytes".into()))?;
-    let sig = Signature::from_bytes(&arr);
-    key.verify(&epoch_message(&req.did, req.epoch, req.ts), &sig)
-        .map_err(|_| WardlineError::InvalidSignature("epoch update".into()))
+    Ok(Json(json!({
+        "status": "epoch_updated",
+        "did": update.target_did,
+        "epoch": update.min_epoch,
+    })))
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -198,16 +193,6 @@ fn random_session_id() -> String {
     let mut bytes = [0u8; 16];
     rand::thread_rng().fill(&mut bytes);
     hex::encode(bytes)
-}
-
-/// Parse a `net://<proto>/<host>/<path-prefix>` capability URI into (proto, host, path_prefix).
-fn parse_net_uri(with: &str) -> Option<(String, String, String)> {
-    let rest = with.strip_prefix("net://")?;
-    let mut it = rest.splitn(3, '/');
-    let proto = it.next()?.to_string();
-    let host = it.next()?.to_string();
-    let path = it.next().unwrap_or("").to_string();
-    Some((proto, host, path))
 }
 
 pub struct InvokeOutcome {
@@ -261,10 +246,16 @@ pub async fn enforce_invoke(state: &Arc<AppState>, req: &InvokeRequest) -> Resul
     // the leaf token must actually grant the requested capability
     capability_granted(&req.ucan_token, &req.capability.with, &req.capability.can).map_err(fail)?;
 
-    // 3. execute within the boundary (net:// capabilities go through the SSRF egress guard)
-    let output = execute_capability(state, req).await?;
+    // 3. runtime caveat enforcement against the concrete params before any execution
+    let granting = find_granting_capability(&req.ucan_token, &req.capability.with, &req.capability.can)
+        .ok_or_else(|| err_response(StatusCode::FORBIDDEN, "capability not granted"))?;
+    let limits = caveats::enforce_runtime_caveats(granting, &req.params)
+        .map_err(|e| err_response(StatusCode::FORBIDDEN, e))?;
 
-    // 4. emit the signed tool receipt to the spooler
+    // 4. execute within the boundary (net:// capabilities go through the SSRF egress guard)
+    let output = execute_capability(state, req, &limits).await?;
+
+    // 5. emit the signed tool receipt to the spooler
     let session_id = req.session_id.clone().unwrap_or_else(random_session_id);
     let (seq, prev_cid) = state.tracker.next(&session_id);
     let output_bytes = serde_json::to_vec(&output).expect("output serialization is infallible");
@@ -278,6 +269,7 @@ pub async fn enforce_invoke(state: &Arc<AppState>, req: &InvokeRequest) -> Resul
         input_sha256: body_sha256,
         output_sha256: sha256_hex(&output_bytes),
         ts: now,
+        signer_did: wardline_core::verifying_key_to_did(&state.operator_key.verifying_key()),
         sig: String::new(),
     };
     receipt.sign(&state.operator_key);
@@ -303,15 +295,19 @@ fn tracing_warn(msg: &str) {
     eprintln!("wardline-proxy warn: {msg}");
 }
 
-async fn execute_capability(state: &Arc<AppState>, req: &InvokeRequest) -> Result<Value, (StatusCode, Json<Value>)> {
-    if let Some((proto, host, _path_prefix)) = parse_net_uri(&req.capability.with) {
+async fn execute_capability(
+    state: &Arc<AppState>,
+    req: &InvokeRequest,
+    limits: &caveats::RuntimeLimits,
+) -> Result<Value, (StatusCode, Json<Value>)> {
+    if req.capability.with.starts_with("net://") {
         if req.capability.can != "net/get" && req.capability.can != "net/post" {
             return Err(err_response(
                 StatusCode::BAD_REQUEST,
                 format!("unsupported network ability '{}'", req.capability.can),
             ));
         }
-        return execute_net(state, req, &proto, &host).await;
+        return execute_net(state, req, limits).await;
     }
     // fs/git execution is performed by the calling worker inside its own sandbox; the proxy
     // records the authorization decision as the enforcement evidence.
@@ -325,54 +321,37 @@ async fn execute_capability(state: &Arc<AppState>, req: &InvokeRequest) -> Resul
 async fn execute_net(
     state: &Arc<AppState>,
     req: &InvokeRequest,
-    proto: &str,
-    host: &str,
+    limits: &caveats::RuntimeLimits,
 ) -> Result<Value, (StatusCode, Json<Value>)> {
+    // strict shared parser: rejects userinfo/query/fragment smuggling and traversal
+    let parsed = wardline_core::ParsedNetUri::parse(&req.capability.with)
+        .map_err(|e| err_response(StatusCode::BAD_REQUEST, e))?;
     let path = req
         .params
         .get("path")
         .and_then(Value::as_str)
         .unwrap_or("")
-        .trim_start_matches('/');
-    let port: u16 = req
-        .params
-        .get("port")
-        .and_then(Value::as_u64)
-        .unwrap_or(if proto == "https" { 443 } else { 80 })
-        .try_into()
-        .map_err(|_| err_response(StatusCode::BAD_REQUEST, "invalid port"))?;
-    let url = format!("{proto}://{host}:{port}/{path}");
-    let parsed = url::Url::parse(&url).map_err(|e| err_response(StatusCode::BAD_REQUEST, format!("bad url: {e}")))?;
-    let url_host = parsed.host_str().ok_or_else(|| err_response(StatusCode::BAD_REQUEST, "url has no host"))?;
-    if url_host != host {
-        return Err(err_response(StatusCode::BAD_REQUEST, "url host mismatch"));
-    }
+        .to_string();
+    let default_port = if parsed.scheme == "https" { 443 } else { 80 };
 
-    // SSRF guard: resolve, classify, reject non-public, pin the socket, disable redirects
-    let addr = resolve_public(host, port)
+    // caveat ceiling overrides the proxy-wide default
+    let max_kb = limits.max_resp_kb.unwrap_or(state.max_resp_kb);
+    let result = fetch_pinned(&parsed, &path, default_port, max_kb * 1024)
         .await
-        .map_err(|e| err_response(StatusCode::FORBIDDEN, e))?;
-    let client = pinned_client(host, addr).map_err(|e| err_response(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| err_response(StatusCode::BAD_GATEWAY, format!("egress failed: {e}")))?;
-    let status = resp.status().as_u16();
-    let cap_bytes = state.max_resp_kb * 1024;
-    let body = resp
-        .bytes()
-        .await
-        .map_err(|e| err_response(StatusCode::BAD_GATEWAY, format!("egress body read failed: {e}")))?;
-    let truncated = body.len() as u64 > cap_bytes;
-    let body = &body[..body.len().min(cap_bytes as usize)];
+        .map_err(|e| {
+            let status = match &e {
+                ssrf::SsrfError::BlockedIp(_) => StatusCode::FORBIDDEN,
+                ssrf::SsrfError::InvalidUrl(_) => StatusCode::BAD_GATEWAY,
+                ssrf::SsrfError::Dns { .. } => StatusCode::BAD_GATEWAY,
+            };
+            err_response(status, e)
+        })?;
     Ok(json!({
-        "status": status,
-        "body_sha256": sha256_hex(body),
-        "body_len": body.len(),
-        "truncated": truncated,
-        "pinned_addr": addr.to_string(),
+        "status": result.status,
+        "body_sha256": sha256_hex(&result.body),
+        "body_len": result.body.len(),
+        "truncated": result.truncated,
+        "pinned_addr": result.pinned_addr.to_string(),
     }))
 }
 

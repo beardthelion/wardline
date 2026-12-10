@@ -21,6 +21,11 @@ fn cap(with: &str, can: &str) -> Capability {
     Capability { with: with.into(), can: can.into(), nb: BTreeMap::new() }
 }
 
+fn cap_nb(with: &str, can: &str, nb: Value) -> Capability {
+    let map = nb.as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    Capability { with: with.into(), can: can.into(), nb: map }
+}
+
 struct Fixture {
     root_key: SigningKey,
     leaf_key: SigningKey,
@@ -45,6 +50,7 @@ fn build_fixture(root_caps: Vec<Capability>, leaf_caps: Vec<Capability>, ttl: u6
         exp: now + ttl,
         nnc: Some("epoch:14:550e8400-e29b-41d4-a716-446655440000".into()),
         att: root_caps,
+        fct: BTreeMap::new(),
         prf: vec![],
         sig: String::new(),
     };
@@ -58,6 +64,7 @@ fn build_fixture(root_caps: Vec<Capability>, leaf_caps: Vec<Capability>, ttl: u6
         exp: now + ttl,
         nnc: Some("epoch:14:550e8400-e29b-41d4-a716-446655440000".into()),
         att: leaf_caps,
+        fct: BTreeMap::new(),
         prf: vec![root.cid()],
         sig: String::new(),
     };
@@ -173,7 +180,10 @@ async fn end_to_end_invoke_receipt_car_ans104() {
     assert_eq!(tags.get("Protocol").unwrap(), "Wardline-Provenance-v1");
     assert_eq!(tags.get("Step-Count").unwrap(), "2");
     assert_eq!(tags.get("Content-Type").unwrap(), "application/vnd.ipld.car");
-    assert_eq!(item.data, car_bytes);
+    // finalize rewrites the CAR rooted at the chain tip; bundled bytes match the rewritten file
+    let final_car = std::fs::read(&car_path).unwrap();
+    assert_eq!(item.data, final_car);
+    assert!(final_car.len() >= car_bytes.len());
 
     // health endpoint reports spool connectivity
     let resp = client
@@ -291,19 +301,16 @@ async fn epoch_bump_invalidates_old_epoch_tokens() {
     let bed = start_bed(&fx.root_did, generate_signing_key()).await;
     let client = reqwest::Client::new();
 
-    // operator bumps its epoch watermark to 15
-    let ts = now_secs();
-    let msg = format!("wardline-epoch-v1\n{}\n15\n{ts}", fx.root_did);
-    use ed25519_dalek::Signer;
-    let sig = fx.root_key.sign(msg.as_bytes());
-    use base64::Engine;
-    let body = json!({
-        "did": fx.root_did,
-        "epoch": 15,
-        "ts": ts,
-        "sig": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig.to_bytes()),
-    });
-    let (status, resp) = post(&client, bed.proxy_addr, "/epoch", body).await;
+    // operator bumps its epoch watermark to 15 via a signed epoch update
+    let mut update = wardline_core::revocation::SignedEpochUpdate {
+        iss: fx.root_did.clone(),
+        target_did: fx.root_did.clone(),
+        min_epoch: 15,
+        ts: now_secs(),
+        sig: String::new(),
+    };
+    update.sign(&fx.root_key);
+    let (status, resp) = post(&client, bed.proxy_addr, "/epoch", serde_json::to_value(&update).unwrap()).await;
     assert_eq!(status, 200, "epoch failed: {resp}");
 
     // leaf carries nnc epoch:14 -> now invalid
@@ -377,5 +384,215 @@ async fn traversal_and_capability_escalation_rejected() {
     let body = invoke_body(&fx, "fs://workspace/repo/src/x.rs", "fs/write", json!({}), "sess-esc2");
     let (status, _) = post(&client, bed.proxy_addr, "/invoke", body).await;
     assert_eq!(status, 403);
+    let _ = std::fs::remove_dir_all(&bed.spool_dir);
+}
+
+#[tokio::test]
+async fn unauthorized_epoch_update_rejected() {
+    let fx = build_fixture(
+        vec![cap("fs://workspace/repo/", "fs/*")],
+        vec![cap("fs://workspace/repo/src/", "fs/read")],
+        100,
+    );
+    let bed = start_bed(&fx.root_did, generate_signing_key()).await;
+    let client = reqwest::Client::new();
+
+    // unrelated signer, valid self-signature, not pinned -> 403
+    let stray = generate_signing_key();
+    let stray_did = did_for_signing_key(&stray);
+    let mut update = wardline_core::revocation::SignedEpochUpdate {
+        iss: stray_did.clone(),
+        target_did: fx.root_did.clone(),
+        min_epoch: 99,
+        ts: now_secs(),
+        sig: String::new(),
+    };
+    update.sign(&stray);
+    let (status, _) = post(&client, bed.proxy_addr, "/epoch", serde_json::to_value(&update).unwrap()).await;
+    assert_eq!(status, 403);
+
+    // forged signature -> 401
+    let mut forged = wardline_core::revocation::SignedEpochUpdate {
+        iss: fx.root_did.clone(),
+        target_did: fx.root_did.clone(),
+        min_epoch: 99,
+        ts: now_secs(),
+        sig: String::new(),
+    };
+    forged.sign(&stray); // signed by the wrong key
+    let (status, _) = post(&client, bed.proxy_addr, "/epoch", serde_json::to_value(&forged).unwrap()).await;
+    assert_eq!(status, 401);
+
+    // stale timestamp -> 401
+    let mut stale = wardline_core::revocation::SignedEpochUpdate {
+        iss: fx.root_did.clone(),
+        target_did: fx.root_did.clone(),
+        min_epoch: 99,
+        ts: now_secs() - 3600,
+        sig: String::new(),
+    };
+    stale.sign(&fx.root_key);
+    let (status, _) = post(&client, bed.proxy_addr, "/epoch", serde_json::to_value(&stale).unwrap()).await;
+    assert_eq!(status, 401);
+
+    // valid bump to 15 succeeds, monotone downgrade after that is rejected
+    let mut ok = wardline_core::revocation::SignedEpochUpdate {
+        iss: fx.root_did.clone(),
+        target_did: fx.root_did.clone(),
+        min_epoch: 15,
+        ts: now_secs(),
+        sig: String::new(),
+    };
+    ok.sign(&fx.root_key);
+    let (status, _) = post(&client, bed.proxy_addr, "/epoch", serde_json::to_value(&ok).unwrap()).await;
+    assert_eq!(status, 200);
+    let mut downgrade = wardline_core::revocation::SignedEpochUpdate {
+        iss: fx.root_did.clone(),
+        target_did: fx.root_did.clone(),
+        min_epoch: 14,
+        ts: now_secs(),
+        sig: String::new(),
+    };
+    downgrade.sign(&fx.root_key);
+    let (status, _) = post(&client, bed.proxy_addr, "/epoch", serde_json::to_value(&downgrade).unwrap()).await;
+    assert_eq!(status, 403);
+    let _ = std::fs::remove_dir_all(&bed.spool_dir);
+}
+
+#[tokio::test]
+async fn runtime_caveat_enforcement_on_invoke() {
+    // fs caveats: allow_ext + deny_glob + max_bytes
+    let fx = build_fixture(
+        vec![cap("fs://workspace/repo/", "fs/*")],
+        vec![cap_nb("fs://workspace/repo/src/", "fs/*", json!({
+            "allow_ext": ["rs"],
+            "deny_glob": ["**/.env*", "**/secrets/**"],
+            "max_bytes": 16,
+        }))],
+        100,
+    );
+    let bed = start_bed(&fx.root_did, generate_signing_key()).await;
+    let client = reqwest::Client::new();
+
+    // allowed: .rs file, small content, non-denied path
+    let body = invoke_body(&fx, "fs://workspace/repo/src/main.rs", "fs/write", json!({"path": "src/main.rs", "content": "fn main(){}"}), "sess-cav");
+    let (status, resp) = post(&client, bed.proxy_addr, "/invoke", body).await;
+    assert_eq!(status, 200, "should be allowed: {resp}");
+
+    // allow_ext violation
+    let body = invoke_body(&fx, "fs://workspace/repo/src/evil.sh", "fs/write", json!({"path": "src/evil.sh", "content": "x"}), "sess-cav");
+    let (status, _) = post(&client, bed.proxy_addr, "/invoke", body).await;
+    assert_eq!(status, 403);
+
+    // deny_glob violation
+    let body = invoke_body(&fx, "fs://workspace/repo/src/.env", "fs/write", json!({"path": "src/.env", "content": "x"}), "sess-cav");
+    let (status, _) = post(&client, bed.proxy_addr, "/invoke", body).await;
+    assert_eq!(status, 403);
+
+    // max_bytes violation
+    let body = invoke_body(&fx, "fs://workspace/repo/src/big.rs", "fs/write", json!({"path": "src/big.rs", "content": "this content is definitely longer than sixteen bytes"}), "sess-cav");
+    let (status, _) = post(&client, bed.proxy_addr, "/invoke", body).await;
+    assert_eq!(status, 403);
+    let _ = std::fs::remove_dir_all(&bed.spool_dir);
+}
+
+#[tokio::test]
+async fn git_caveat_enforcement_on_invoke() {
+    let fx = build_fixture(
+        vec![cap("git://github.com/o/r", "git/*")],
+        vec![cap_nb("git://github.com/o/r", "git/push", json!({
+            "branch_prefix": "agent-fix/",
+            "no_force": true,
+            "require_signed": true,
+        }))],
+        100,
+    );
+    let bed = start_bed(&fx.root_did, generate_signing_key()).await;
+    let client = reqwest::Client::new();
+
+    let ok = invoke_body(&fx, "git://github.com/o/r", "git/push", json!({"branch": "agent-fix/issue-418"}), "sess-git");
+    let (status, resp) = post(&client, bed.proxy_addr, "/invoke", ok).await;
+    assert_eq!(status, 200, "should be allowed: {resp}");
+
+    let bad_branch = invoke_body(&fx, "git://github.com/o/r", "git/push", json!({"branch": "main"}), "sess-git");
+    let (status, _) = post(&client, bed.proxy_addr, "/invoke", bad_branch).await;
+    assert_eq!(status, 403);
+
+    let force = invoke_body(&fx, "git://github.com/o/r", "git/push", json!({"branch": "agent-fix/x", "force": true}), "sess-git");
+    let (status, _) = post(&client, bed.proxy_addr, "/invoke", force).await;
+    assert_eq!(status, 403);
+
+    let unsigned = invoke_body(&fx, "git://github.com/o/r", "git/push", json!({"branch": "agent-fix/x", "signed": false}), "sess-git");
+    let (status, _) = post(&client, bed.proxy_addr, "/invoke", unsigned).await;
+    assert_eq!(status, 403);
+    let _ = std::fs::remove_dir_all(&bed.spool_dir);
+}
+
+#[tokio::test]
+async fn net_userinfo_smuggling_rejected() {
+    // token is legitimately granted net/https on api.github.com, but the invocation URI
+    // attempts userinfo smuggling toward a loopback target
+    let fx = build_fixture(
+        vec![cap("net://https/api.github.com/", "net/*")],
+        vec![cap("net://https/api.github.com/", "net/get")],
+        100,
+    );
+    let bed = start_bed(&fx.root_did, generate_signing_key()).await;
+    let client = reqwest::Client::new();
+
+    let smuggled = "net://https/api.github.com@127.0.0.1/";
+    let params = json!({});
+    let body_hash = hex::encode(wardline_core::cidutil::sha256(&serde_json::to_vec(&params).unwrap()));
+    let ts = now_secs();
+    let sig = sign_pop_message(&fx.leaf_key, "POST", smuggled, &body_hash, ts);
+    let body = json!({
+        "ucan_token": fx.leaf,
+        "prf_tokens": [fx.root],
+        "pop_signature": sig,
+        "pop_timestamp": ts,
+        "worker_did": fx.worker_did,
+        "capability": { "with": smuggled, "can": "net/get" },
+        "params": params,
+        "session_id": "sess-smuggle",
+    });
+    let (status, resp) = post(&client, bed.proxy_addr, "/invoke", body).await;
+    assert!(status == 400 || status == 403, "smuggling must be rejected, got {status}: {resp}");
+    let _ = std::fs::remove_dir_all(&bed.spool_dir);
+}
+
+#[tokio::test]
+async fn receipts_are_proxy_signed_and_verifiable() {
+    let operator_key = generate_signing_key();
+    let operator_did = did_for_signing_key(&operator_key);
+    let fx = build_fixture(
+        vec![cap("fs://workspace/repo/", "fs/*")],
+        vec![cap("fs://workspace/repo/src/", "fs/read")],
+        100,
+    );
+    let bed = start_bed(&fx.root_did, operator_key).await;
+    let client = reqwest::Client::new();
+
+    let body = invoke_body(&fx, "fs://workspace/repo/src/lib.rs", "fs/read", json!({"path": "src/lib.rs"}), "sess-sig");
+    let (status, _) = post(&client, bed.proxy_addr, "/invoke", body).await;
+    assert_eq!(status, 200);
+    let body = invoke_body(&fx, "fs://workspace/repo/src/main.rs", "fs/read", json!({"path": "src/main.rs"}), "sess-sig");
+    let (status, _) = post(&client, bed.proxy_addr, "/invoke", body).await;
+    assert_eq!(status, 200);
+
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let car_bytes = std::fs::read(bed.spool_dir.join("sess-sig.car")).unwrap();
+    let parsed = wardline_spool::car::read_car(&car_bytes).unwrap();
+    assert_eq!(parsed.blocks.len(), 2);
+
+    // every block is a fully-signed receipt signed by the proxy operator key
+    let mut prev = String::new();
+    for blk in &parsed.blocks {
+        let receipt: wardline_spool::ToolReceipt = serde_json::from_slice(&blk.block).unwrap();
+        assert_eq!(receipt.signer_did, operator_did);
+        assert_eq!(receipt.prev_cid, prev);
+        assert!(!receipt.sig.is_empty());
+        wardline_core::chain::verify_did_signature(&operator_did, &receipt.canonical_bytes(), &receipt.sig).unwrap();
+        prev = receipt.cid_string();
+    }
     let _ = std::fs::remove_dir_all(&bed.spool_dir);
 }

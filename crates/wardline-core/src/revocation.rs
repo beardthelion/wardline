@@ -77,6 +77,57 @@ pub fn verify_revocation_authorization(
     Ok(())
 }
 
+/// A cryptographically signed epoch watermark update for `POST /epoch`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignedEpochUpdate {
+    /// DID signing this update — either the target DID itself or a pinned root operator.
+    pub iss: String,
+    /// DID whose epoch watermark is being raised.
+    pub target_did: String,
+    pub min_epoch: u64,
+    pub ts: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sig: String,
+}
+
+impl SignedEpochUpdate {
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut e = self.clone();
+        e.sig = String::new();
+        let value = serde_json::to_value(&e).expect("epoch update serialization is infallible");
+        crate::cidutil::canonical_json_bytes(&value)
+    }
+
+    pub fn sign(&mut self, key: &SigningKey) {
+        let sig = key.sign(&self.canonical_bytes());
+        self.sig = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+    }
+}
+
+/// Verify a signed epoch update: signature must verify against `iss`, the timestamp must be
+/// within `skew_secs` of `now`, and `iss` must equal `target_did` or be a pinned root operator.
+pub fn verify_epoch_update(
+    update: &SignedEpochUpdate,
+    pinned_roots: &[String],
+    now: u64,
+    skew_secs: u64,
+) -> Result<(), WardlineError> {
+    let skew = now.abs_diff(update.ts);
+    if skew > skew_secs {
+        return Err(WardlineError::InvalidTime(format!(
+            "epoch update timestamp skew {skew}s exceeds tolerance {skew_secs}s"
+        )));
+    }
+    crate::chain::verify_did_signature(&update.iss, &update.canonical_bytes(), &update.sig)?;
+    if update.iss != update.target_did && !pinned_roots.contains(&update.iss) {
+        return Err(WardlineError::NotAuthorized(format!(
+            "epoch update issuer {} is neither the target DID nor a pinned root operator",
+            update.iss
+        )));
+    }
+    Ok(())
+}
+
 struct StoreInner {
     revoked: HashSet<String>,
     min_epochs: HashMap<String, u64>,
@@ -116,13 +167,18 @@ impl RevocationStore {
         self.inner.read().expect("store poisoned").revoked.contains(cid)
     }
 
-    /// Bump the epoch watermark for a DID. Watermarks are monotonic: lower values are ignored.
-    pub fn bump_epoch(&self, did: &str, epoch: u64) {
+    /// Bump the epoch watermark for a DID. Watermarks are monotonic: a value less than or equal
+    /// to the current watermark is rejected as a downgrade.
+    pub fn bump_epoch(&self, did: &str, epoch: u64) -> Result<(), WardlineError> {
         let mut inner = self.inner.write().expect("store poisoned");
         let entry = inner.min_epochs.entry(did.to_string()).or_insert(0);
-        if epoch > *entry {
-            *entry = epoch;
+        if epoch <= *entry {
+            return Err(WardlineError::NotAuthorized(format!(
+                "epoch downgrade rejected: {epoch} <= current watermark {entry} for {did}"
+            )));
         }
+        *entry = epoch;
+        Ok(())
     }
 
     pub fn min_epoch(&self, did: &str) -> u64 {
@@ -209,6 +265,7 @@ mod tests {
             exp: 10_000,
             nnc: None,
             att,
+            fct: BTreeMap::new(),
             prf,
             sig: String::new(),
         };
@@ -267,7 +324,7 @@ mod tests {
         let store = RevocationStore::default();
         let key = generate_signing_key();
         let did = did_for_signing_key(&key);
-        store.bump_epoch(&did, 15);
+        store.bump_epoch(&did, 15).unwrap();
 
         let mut token = make_signed(&key, &did, vec![], vec![]);
         token.nnc = Some("epoch:14:550e8400-e29b-41d4-a716-446655440000".into());
@@ -312,8 +369,62 @@ mod tests {
     #[test]
     fn epoch_watermark_is_monotonic() {
         let store = RevocationStore::default();
-        store.bump_epoch("did:x", 15);
-        store.bump_epoch("did:x", 12);
+        store.bump_epoch("did:x", 15).unwrap();
+        assert!(store.bump_epoch("did:x", 12).is_err());
+        assert!(store.bump_epoch("did:x", 15).is_err());
         assert_eq!(store.min_epoch("did:x"), 15);
+        store.bump_epoch("did:x", 16).unwrap();
+        assert_eq!(store.min_epoch("did:x"), 16);
+    }
+
+    #[test]
+    fn signed_epoch_update_verification() {
+        let key = generate_signing_key();
+        let did = did_for_signing_key(&key);
+        let root_key = generate_signing_key();
+        let root_did = did_for_signing_key(&root_key);
+        let now = 1_000_000u64;
+
+        // self-signed update by the target did
+        let mut upd = SignedEpochUpdate {
+            iss: did.clone(),
+            target_did: did.clone(),
+            min_epoch: 15,
+            ts: now,
+            sig: String::new(),
+        };
+        upd.sign(&key);
+        verify_epoch_update(&upd, &[], now, 60).unwrap();
+
+        // pinned root may update another did
+        let mut upd2 = SignedEpochUpdate {
+            iss: root_did.clone(),
+            target_did: did.clone(),
+            min_epoch: 15,
+            ts: now,
+            sig: String::new(),
+        };
+        upd2.sign(&root_key);
+        verify_epoch_update(&upd2, std::slice::from_ref(&root_did), now, 60).unwrap();
+        // ...but not when unpinned
+        assert!(verify_epoch_update(&upd2, &[], now, 60).is_err());
+
+        // stale timestamp rejected
+        let mut stale = upd.clone();
+        stale.ts = now - 300;
+        stale.sign(&key);
+        assert!(verify_epoch_update(&stale, &[], now, 60).is_err());
+
+        // unrelated signer rejected even with valid self-signature
+        let stray = generate_signing_key();
+        let mut evil = SignedEpochUpdate {
+            iss: did_for_signing_key(&stray),
+            target_did: did.clone(),
+            min_epoch: 99,
+            ts: now,
+            sig: String::new(),
+        };
+        evil.sign(&stray);
+        assert!(verify_epoch_update(&evil, &[], now, 60).is_err());
     }
 }

@@ -4,6 +4,7 @@ members = [
     "crates/wardline-core",
     "crates/wardline-proxy",
     "crates/wardline-spool",
+    "crates/wardline-cli",
 ]
 
 [workspace.package]

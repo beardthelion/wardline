@@ -18,12 +18,15 @@ async fn main() {
         eprintln!("WARDLINE_ROOT_DIDS must list at least one pinned root operator did:key");
         std::process::exit(2);
     }
-    let operator_key = match std::env::var("WARDLINE_OPERATOR_KEY") {
-        Ok(seed) => signing_key_from_seed_hex(&seed).expect("invalid WARDLINE_OPERATOR_KEY hex seed"),
-        Err(_) => {
+    let seed = std::env::var("WARDLINE_PROXY_KEY_HEX")
+        .or_else(|_| std::env::var("WARDLINE_OPERATOR_KEY"))
+        .ok();
+    let operator_key = match seed {
+        Some(seed) => signing_key_from_seed_hex(&seed).expect("invalid WARDLINE_PROXY_KEY_HEX hex seed"),
+        None => {
             let key = generate_signing_key();
             eprintln!(
-                "WARDLINE_OPERATOR_KEY not set; generated ephemeral operator key (seed hex): {}",
+                "WARDLINE_PROXY_KEY_HEX not set; generated ephemeral operator key (seed hex): {}",
                 signing_key_to_seed_hex(&key)
             );
             key

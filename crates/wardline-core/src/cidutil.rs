@@ -148,6 +148,55 @@ pub fn parse_cid_bytes(raw: &[u8]) -> Result<(u64, u64, [u8; 32]), WardlineError
     Ok((version, codec, digest))
 }
 
+/// Serialize a `serde_json::Value` into canonical JSON bytes: object keys sorted at every
+/// depth, no whitespace, arrays in order. Unlike `serde_json::to_vec` this is deterministic
+/// even if the `preserve_order` feature gets enabled anywhere in the dependency graph.
+pub fn canonical_json_bytes(value: &serde_json::Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_canonical(value, &mut out);
+    out
+}
+
+fn write_canonical(value: &serde_json::Value, out: &mut Vec<u8>) {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            out.push(b'{');
+            let mut first = true;
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for key in keys {
+                if !first {
+                    out.push(b',');
+                }
+                first = false;
+                write_json_string(key, out);
+                out.push(b':');
+                write_canonical(&map[key], out);
+            }
+            out.push(b'}');
+        }
+        Value::Array(arr) => {
+            out.push(b'[');
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_canonical(item, out);
+            }
+            out.push(b']');
+        }
+        // scalars are already canonical under compact serde_json encoding
+        other => out.extend_from_slice(
+            &serde_json::to_vec(other).expect("scalar serialization is infallible"),
+        ),
+    }
+}
+
+fn write_json_string(s: &str, out: &mut Vec<u8>) {
+    out.extend_from_slice(&serde_json::to_vec(s).expect("string serialization is infallible"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,6 +217,13 @@ mod tests {
             let enc = base32_encode(case);
             assert_eq!(base32_decode(&enc).unwrap(), case);
         }
+    }
+
+    #[test]
+    fn canonical_json_sorts_nested_keys() {
+        let a = serde_json::json!({"z": 1, "a": {"y": 2, "b": 3}, "list": [1, {"d": 4, "c": 5}]});
+        let manual = b"{\"a\":{\"b\":3,\"y\":2},\"list\":[1,{\"c\":5,\"d\":4}],\"z\":1}";
+        assert_eq!(canonical_json_bytes(&a), manual);
     }
 
     #[test]

@@ -47,6 +47,8 @@ pub struct ToolReceipt {
     pub output_sha256: String,
     pub ts: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub signer_did: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sig: String,
 }
 
@@ -71,12 +73,15 @@ struct SessionState {
     blocks: Vec<(Vec<u8>, Vec<u8>)>,
     tip_cid: String,
     next_seq: u64,
+    writer: Option<car::CarWriter>,
 }
 
 pub struct Spooler {
     pub spool_dir: PathBuf,
     pub signing_key: SigningKey,
     pub bundler_url: Option<String>,
+    /// When non-empty, only receipts signed by these proxy DIDs are accepted.
+    pub trusted_proxy_dids: Vec<String>,
     sessions: Mutex<HashMap<String, SessionState>>,
 }
 
@@ -86,16 +91,26 @@ impl Spooler {
             spool_dir: spool_dir.to_path_buf(),
             signing_key,
             bundler_url,
+            trusted_proxy_dids: std::env::var("WARDLINE_TRUSTED_PROXY_DIDS")
+                .unwrap_or_default()
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
             sessions: Mutex::new(HashMap::new()),
         })
     }
 
-    /// Ingest one receipt: validate chain linkage, append the IPLD block, rewrite the session CAR.
-    /// Returns the new tip CID string.
+    /// Ingest one receipt: verify its signature and chain linkage, append the IPLD block to the
+    /// session CAR in O(1), and track the block for finalization. Returns the new tip CID string.
     pub async fn ingest(&self, receipt: &ToolReceipt) -> Result<String, SpoolError> {
+        self.verify_receipt_sig(receipt)?;
         let cid_string = receipt.cid_string();
         let cid_bytes = receipt.cid_bytes();
-        let block = receipt.canonical_bytes();
+        // the block stores the full receipt including its signature so downstream verifiers can
+        // check it; the CID remains content-addressed over the canonical sig-stripped bytes,
+        // which verifiers recompute by stripping `sig` from the block payload
+        let block = serde_json::to_vec(receipt).expect("receipt serialization is infallible");
         {
             let mut sessions = self.sessions.lock().await;
             let session = sessions.entry(receipt.session_id.clone()).or_default();
@@ -111,17 +126,37 @@ impl Spooler {
                     receipt.session_id, receipt.prev_cid, session.tip_cid
                 )));
             }
+            let writer = session
+                .writer
+                .get_or_insert_with(|| car::CarWriter::new(self.car_path(&receipt.session_id)));
+            writer.append_block(&cid_bytes, &block).await?;
             session.blocks.push((cid_bytes, block));
             session.tip_cid = cid_string.clone();
             session.next_seq += 1;
-            let car_bytes = write_car(
-                &parse_cid_to_bytes(&session.tip_cid)?,
-                &session.blocks,
-            );
-            let path = self.car_path(&receipt.session_id);
-            tokio::fs::write(&path, &car_bytes).await?;
         }
         Ok(cid_string)
+    }
+
+    /// Verify a receipt's Ed25519 signature. When trusted proxy DIDs are configured the signer
+    /// must be one of them; otherwise the signature is verified against `signer_did` (falling
+    /// back to `actor_did` for legacy receipts).
+    fn verify_receipt_sig(&self, receipt: &ToolReceipt) -> Result<(), SpoolError> {
+        if receipt.sig.is_empty() {
+            return Err(SpoolError::BadReceipt("receipt is unsigned".into()));
+        }
+        let signer = if receipt.signer_did.is_empty() {
+            &receipt.actor_did
+        } else {
+            &receipt.signer_did
+        };
+        if !self.trusted_proxy_dids.is_empty() && !self.trusted_proxy_dids.contains(signer) {
+            return Err(SpoolError::BadReceipt(format!(
+                "receipt signer {signer} is not a trusted proxy DID"
+            )));
+        }
+        wardline_core::chain::verify_did_signature(signer, &receipt.canonical_bytes(), &receipt.sig)
+            .map_err(|e| SpoolError::BadReceipt(format!("receipt signature invalid: {e}")))?;
+        Ok(())
     }
 
     fn car_path(&self, session_id: &str) -> PathBuf {
@@ -140,6 +175,18 @@ impl Spooler {
     /// to the configured bundler or write it to disk in dry-run mode. Returns the item id
     /// (sha256 of the serialized item, hex).
     pub async fn finalize(&self, session_id: &str) -> Result<String, SpoolError> {
+        // rewrite the append-only spool file once, rooted at the chain tip, so the bundled CAR
+        // header carries the true session root CID
+        {
+            let sessions = self.sessions.lock().await;
+            if let Some(session) = sessions.get(session_id) {
+                if !session.tip_cid.is_empty() {
+                    let root = parse_cid_to_bytes(&session.tip_cid)?;
+                    let car_bytes = write_car(&root, &session.blocks);
+                    tokio::fs::write(self.car_path(session_id), &car_bytes).await?;
+                }
+            }
+        }
         let car_bytes = tokio::fs::read(self.car_path(session_id)).await?;
         let step_count = self.step_count(session_id).await;
         let root_cid = {
@@ -205,8 +252,10 @@ mod tests {
     use super::*;
     use wardline_core::keys::generate_signing_key;
 
-    fn receipt(session: &str, seq: u64, prev: &str) -> ToolReceipt {
-        ToolReceipt {
+    fn receipt(session: &str, seq: u64, prev: &str, key: &ed25519_dalek::SigningKey) -> ToolReceipt {
+        use base64::Engine;
+        use ed25519_dalek::Signer;
+        let mut r = ToolReceipt {
             session_id: session.into(),
             seq,
             prev_cid: prev.into(),
@@ -216,8 +265,12 @@ mod tests {
             input_sha256: "00".into(),
             output_sha256: "11".into(),
             ts: 1000 + seq,
-            sig: "c2ln".into(),
-        }
+            signer_did: wardline_core::keys::did_for_signing_key(key),
+            sig: String::new(),
+        };
+        let sig = key.sign(&r.canonical_bytes());
+        r.sig = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig.to_bytes());
+        r
     }
 
     #[tokio::test]
@@ -226,17 +279,26 @@ mod tests {
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let spool = Spooler::new(&dir, generate_signing_key(), None);
 
-        let r0 = receipt("s1", 0, "");
+        let proxy_key = generate_signing_key();
+        let r0 = receipt("s1", 0, "", &proxy_key);
         let tip0 = spool.ingest(&r0).await.unwrap();
-        let r1 = receipt("s1", 1, &tip0);
+        let r1 = receipt("s1", 1, &tip0, &proxy_key);
         let tip1 = spool.ingest(&r1).await.unwrap();
 
         // broken link is rejected
-        let bad = receipt("s1", 2, "wrongcid");
+        let bad = receipt("s1", 2, "wrongcid", &proxy_key);
         assert!(spool.ingest(&bad).await.is_err());
         // seq skip is rejected
-        let skip = receipt("s1", 5, &tip1);
+        let skip = receipt("s1", 5, &tip1, &proxy_key);
         assert!(spool.ingest(&skip).await.is_err());
+        // unsigned or wrongly-signed receipts are rejected
+        let mut unsigned = receipt("s1", 2, &tip1, &proxy_key);
+        unsigned.sig = String::new();
+        assert!(spool.ingest(&unsigned).await.is_err());
+        let wrong_key = generate_signing_key();
+        let mut wrong_sig = receipt("s1", 2, &tip1, &proxy_key);
+        wrong_sig.signer_did = wardline_core::keys::did_for_signing_key(&wrong_key);
+        assert!(spool.ingest(&wrong_sig).await.is_err());
 
         let car_bytes = tokio::fs::read(dir.join("s1.car")).await.unwrap();
         let parsed = car::read_car(&car_bytes).unwrap();
@@ -253,7 +315,14 @@ mod tests {
         assert_eq!(tags.get("Step-Count").unwrap(), "2");
         assert_eq!(tags.get("Root-CID").unwrap(), &tip1);
         assert_eq!(tags.get("Content-Type").unwrap(), "application/vnd.ipld.car");
-        assert_eq!(item.data, car_bytes);
+        // finalize rewrites the CAR rooted at the chain tip; the bundled bytes match the file
+        let final_car = tokio::fs::read(dir.join("s1.car")).await.unwrap();
+        assert_eq!(item.data, final_car);
+        let parsed_final = car::read_car(&final_car).unwrap();
+        assert_eq!(parsed_final.blocks.len(), 2);
+        // header root is the tip CID
+        let root_as_string = wardline_core::cidutil::cid_bytes_to_string(&parsed_final.root_cids[0]);
+        assert_eq!(root_as_string, tip1);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

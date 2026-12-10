@@ -43,6 +43,18 @@ pub fn sign_token(token: &mut UcanToken, key: &SigningKey) {
     token.sig = URL_SAFE_NO_PAD.encode(sig.to_bytes());
 }
 
+/// Verify an Ed25519 signature over arbitrary message bytes against a `did:key`.
+pub fn verify_did_signature(
+    did: &str,
+    message: &[u8],
+    sig_b64: &str,
+) -> Result<(), WardlineError> {
+    let key = did_key_to_verifying_key(did)?;
+    let sig = decode_signature(sig_b64)?;
+    key.verify(message, &sig)
+        .map_err(|_| WardlineError::InvalidSignature(format!("signature for {did}")))
+}
+
 fn decode_signature(sig_b64: &str) -> Result<Signature, WardlineError> {
     let raw = URL_SAFE_NO_PAD
         .decode(sig_b64)
@@ -214,6 +226,7 @@ mod tests {
             exp,
             nnc: None,
             att,
+            fct: BTreeMap::new(),
             prf: vec![],
             sig: String::new(),
         }
@@ -252,6 +265,41 @@ mod tests {
         sign_token(&mut leaf, &leaf_key);
 
         Chain { root_key, mid_key, leaf_key, root, mid, leaf }
+    }
+
+
+    #[test]
+    fn canonical_cid_ignores_nested_key_ordering() {
+        // same token, two different key orderings in nested nb/fct json
+        let json_a = r#"{
+            "ucv":"0.10.0","iss":"ISS","aud":"AUD","nbf":0,"exp":100,
+            "att":[{"with":"fs://workspace/r/x","can":"fs/write",
+                    "nb":{"max_bytes":1024,"nested":{"z":1,"a":2}}}],
+            "fct":{"alpha":{"y":1,"x":2},"beta":3},
+            "prf":[]
+        }"#;
+        let json_b = r#"{
+            "ucv":"0.10.0","iss":"ISS","aud":"AUD","nbf":0,"exp":100,
+            "att":[{"with":"fs://workspace/r/x","can":"fs/write",
+                    "nb":{"nested":{"a":2,"z":1},"max_bytes":1024}}],
+            "fct":{"beta":3,"alpha":{"x":2,"y":1}},
+            "prf":[]
+        }"#;
+        let a: UcanToken = serde_json::from_str(json_a).unwrap();
+        let b: UcanToken = serde_json::from_str(json_b).unwrap();
+        assert_eq!(a.compute_cid(), b.compute_cid());
+        assert_eq!(a.signing_bytes(), b.signing_bytes());
+
+        // a signature over one ordering verifies against the other ordering
+        let key = generate_signing_key();
+        let did = did_for_signing_key(&key);
+        let mut a = a;
+        a.iss = did.clone();
+        let mut b = b;
+        b.iss = did;
+        sign_token(&mut a, &key);
+        b.sig = a.sig.clone();
+        verify_token_signature(&b).unwrap();
     }
 
     #[test]

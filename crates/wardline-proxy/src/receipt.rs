@@ -23,6 +23,9 @@ pub struct ToolReceipt {
     pub input_sha256: String,
     pub output_sha256: String,
     pub ts: u64,
+    /// DID of the proxy key that signed this receipt.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub signer_did: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sig: String,
 }
