@@ -1,0 +1,319 @@
+//! Signed revocation (CRL) payloads, ancestry-based revocation authorization, epoch watermarks,
+//! and a thread-safe in-memory store with a fail-closed sync watchdog.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::RwLock;
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
+use serde::{Deserialize, Serialize};
+
+use crate::attenuation::UcanToken;
+use crate::chain::{collect_ancestry, did_key_to_verifying_key};
+use crate::WardlineError;
+
+/// Delegations with a remaining TTL longer than this (seconds) require a fresh CRL sync.
+pub const LONG_TTL_THRESHOLD_SECS: u64 = 120;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignedRevocation {
+    pub iss: String,
+    pub revoke_cid: String,
+    pub reason: String,
+    pub ts: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sig: String,
+}
+
+impl SignedRevocation {
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut r = self.clone();
+        r.sig = String::new();
+        serde_json::to_vec(&r).expect("revocation serialization is infallible")
+    }
+
+    pub fn sign(&mut self, key: &SigningKey) {
+        let sig = key.sign(&self.canonical_bytes());
+        self.sig = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+    }
+}
+
+pub fn verify_revocation_signature(rev: &SignedRevocation) -> Result<(), WardlineError> {
+    let key = did_key_to_verifying_key(&rev.iss)?;
+    let raw = URL_SAFE_NO_PAD
+        .decode(&rev.sig)
+        .map_err(|e| WardlineError::InvalidSignature(format!("bad base64url: {e}")))?;
+    let arr: [u8; 64] = raw
+        .try_into()
+        .map_err(|_| WardlineError::InvalidSignature("signature must be 64 bytes".into()))?;
+    let sig = Signature::from_bytes(&arr);
+    key.verify(&rev.canonical_bytes(), &sig)
+        .map_err(|_| WardlineError::InvalidSignature("revocation".into()))
+}
+
+/// A revocation for `target` is authorized iff `revoke.iss` matches the target's own issuer or
+/// any issuer in its verified proof ancestry, and the signature verifies against `revoke.iss`.
+pub fn verify_revocation_authorization(
+    rev: &SignedRevocation,
+    target: &UcanToken,
+    proofs: &[UcanToken],
+) -> Result<(), WardlineError> {
+    verify_revocation_signature(rev)?;
+    if rev.revoke_cid != target.cid() {
+        return Err(WardlineError::UnauthorizedRevocation(format!(
+            "revocation cid {} does not match target cid {}",
+            rev.revoke_cid,
+            target.cid()
+        )));
+    }
+    let ancestry = collect_ancestry(target, proofs)?;
+    if !ancestry.contains(&rev.iss) {
+        return Err(WardlineError::UnauthorizedRevocation(format!(
+            "revocation issuer {} is not in the target token's verified ancestry",
+            rev.iss
+        )));
+    }
+    Ok(())
+}
+
+struct StoreInner {
+    revoked: HashSet<String>,
+    min_epochs: HashMap<String, u64>,
+    last_sync_ts: u64,
+}
+
+/// Thread-safe in-memory revocation store. Fail-closed: delegations with a remaining TTL over
+/// [`LONG_TTL_THRESHOLD_SECS`] are rejected when the CRL sync is stale.
+pub struct RevocationStore {
+    inner: RwLock<StoreInner>,
+    stale_after_secs: u64,
+}
+
+impl Default for RevocationStore {
+    fn default() -> Self {
+        Self::new(120)
+    }
+}
+
+impl RevocationStore {
+    pub fn new(stale_after_secs: u64) -> Self {
+        Self {
+            inner: RwLock::new(StoreInner {
+                revoked: HashSet::new(),
+                min_epochs: HashMap::new(),
+                last_sync_ts: 0,
+            }),
+            stale_after_secs,
+        }
+    }
+
+    pub fn revoke(&self, cid: &str) {
+        self.inner.write().expect("store poisoned").revoked.insert(cid.to_string());
+    }
+
+    pub fn is_revoked(&self, cid: &str) -> bool {
+        self.inner.read().expect("store poisoned").revoked.contains(cid)
+    }
+
+    /// Bump the epoch watermark for a DID. Watermarks are monotonic: lower values are ignored.
+    pub fn bump_epoch(&self, did: &str, epoch: u64) {
+        let mut inner = self.inner.write().expect("store poisoned");
+        let entry = inner.min_epochs.entry(did.to_string()).or_insert(0);
+        if epoch > *entry {
+            *entry = epoch;
+        }
+    }
+
+    pub fn min_epoch(&self, did: &str) -> u64 {
+        self.inner
+            .read()
+            .expect("store poisoned")
+            .min_epochs
+            .get(did)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn epoch_watermarks(&self) -> HashMap<String, u64> {
+        self.inner.read().expect("store poisoned").min_epochs.clone()
+    }
+
+    pub fn note_sync(&self, now: u64) {
+        self.inner.write().expect("store poisoned").last_sync_ts = now;
+    }
+
+    pub fn last_sync_ts(&self) -> u64 {
+        self.inner.read().expect("store poisoned").last_sync_ts
+    }
+
+    /// Check a token against the revocation store: CID revocation, epoch watermark, and the
+    /// fail-closed sync watchdog. `issuer_dids` should include the token issuer plus any
+    /// ancestor issuers whose epochs govern the chain.
+    pub fn check_token(
+        &self,
+        token: &UcanToken,
+        issuer_dids: &[String],
+        now: u64,
+    ) -> Result<(), WardlineError> {
+        let cid = token.cid();
+        let inner = self.inner.read().expect("store poisoned");
+        if inner.revoked.contains(&cid) {
+            return Err(WardlineError::Revoked(format!("token cid {cid} is revoked")));
+        }
+        if let Some(epoch) = token.nnc_epoch() {
+            for did in issuer_dids {
+                let min = inner.min_epochs.get(did).copied().unwrap_or(0);
+                if epoch < min {
+                    return Err(WardlineError::Revoked(format!(
+                        "token epoch {epoch} is below minimum epoch {min} for {did}"
+                    )));
+                }
+            }
+        }
+        // fail-closed watchdog: long-lived delegations require a fresh CRL sync
+        let remaining_ttl = token.exp.saturating_sub(now);
+        if remaining_ttl > LONG_TTL_THRESHOLD_SECS {
+            let staleness = now.saturating_sub(inner.last_sync_ts);
+            if staleness > self.stale_after_secs {
+                return Err(WardlineError::StaleSync(format!(
+                    "CRL sync is {staleness}s stale (max {}s) and token TTL {remaining_ttl}s exceeds {LONG_TTL_THRESHOLD_SECS}s",
+                    self.stale_after_secs
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attenuation::Capability;
+    use crate::chain::sign_token;
+    use crate::keys::{did_for_signing_key, generate_signing_key};
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+
+    fn cap(with: &str, can: &str) -> Capability {
+        Capability { with: with.into(), can: can.into(), nb: BTreeMap::<String, Value>::new() }
+    }
+
+    fn make_signed(key: &SigningKey, aud: &str, att: Vec<Capability>, prf: Vec<String>) -> UcanToken {
+        let did = did_for_signing_key(key);
+        let mut t = UcanToken {
+            ucv: "0.10.0".into(),
+            iss: did,
+            aud: aud.into(),
+            nbf: 0,
+            exp: 10_000,
+            nnc: None,
+            att,
+            prf,
+            sig: String::new(),
+        };
+        sign_token(&mut t, key);
+        t
+    }
+
+    fn build() -> (SigningKey, SigningKey, SigningKey, UcanToken, UcanToken, UcanToken) {
+        let root_key = generate_signing_key();
+        let leaf_key = generate_signing_key();
+        let stray_key = generate_signing_key();
+        let root_did = did_for_signing_key(&root_key);
+        let leaf_did = did_for_signing_key(&leaf_key);
+
+        let root = make_signed(&root_key, &leaf_did, vec![cap("fs://workspace/repo/", "fs/*")], vec![]);
+        let leaf = make_signed(&leaf_key, &leaf_did, vec![cap("fs://workspace/repo/src/", "fs/read")], vec![root.cid()]);
+        let _ = root_did;
+        (root_key, leaf_key, stray_key, root, leaf.clone(), leaf)
+    }
+
+    #[test]
+    fn valid_root_revocation_invalidates_leaf() {
+        let (root_key, _leaf_key, _stray, root, leaf, _) = build();
+        let mut rev = SignedRevocation {
+            iss: did_for_signing_key(&root_key),
+            revoke_cid: leaf.cid(),
+            reason: "compromised".into(),
+            ts: 100,
+            sig: String::new(),
+        };
+        rev.sign(&root_key);
+        verify_revocation_authorization(&rev, &leaf, std::slice::from_ref(&root)).unwrap();
+
+        let store = RevocationStore::default();
+        store.revoke(&rev.revoke_cid);
+        let leaf_iss = leaf.iss.clone();
+        assert!(store.check_token(&leaf, &[leaf_iss], 500).is_err());
+    }
+
+    #[test]
+    fn unrelated_did_revocation_rejected() {
+        let (_root_key, _leaf_key, stray_key, root, leaf, _) = build();
+        let mut rev = SignedRevocation {
+            iss: did_for_signing_key(&stray_key),
+            revoke_cid: leaf.cid(),
+            reason: "malicious".into(),
+            ts: 100,
+            sig: String::new(),
+        };
+        rev.sign(&stray_key);
+        assert!(verify_revocation_authorization(&rev, &leaf, std::slice::from_ref(&root)).is_err());
+    }
+
+    #[test]
+    fn epoch_bump_invalidates_older_epoch_tokens() {
+        let store = RevocationStore::default();
+        let key = generate_signing_key();
+        let did = did_for_signing_key(&key);
+        store.bump_epoch(&did, 15);
+
+        let mut token = make_signed(&key, &did, vec![], vec![]);
+        token.nnc = Some("epoch:14:550e8400-e29b-41d4-a716-446655440000".into());
+        sign_token(&mut token, &key);
+        assert!(store.check_token(&token, std::slice::from_ref(&did), 100).is_err());
+
+        let mut fresh = make_signed(&key, &did, vec![], vec![]);
+        fresh.nnc = Some("epoch:15:550e8400-e29b-41d4-a716-446655440001".into());
+        sign_token(&mut fresh, &key);
+        // token ttl is huge so this also exercises the watchdog; sync first
+        store.note_sync(100);
+        assert!(store.check_token(&fresh, std::slice::from_ref(&did), 100).is_ok());
+    }
+
+    #[test]
+    fn watchdog_fails_closed_on_stale_sync() {
+        let store = RevocationStore::default();
+        let key = generate_signing_key();
+        let did = did_for_signing_key(&key);
+        let token = make_signed(&key, &did, vec![], vec![]);
+        // never synced: ttl ~9000 > 120 and sync age 1000s > 120s -> reject
+        assert!(matches!(
+            store.check_token(&token, std::slice::from_ref(&did), 1000),
+            Err(WardlineError::StaleSync(_))
+        ));
+        // fresh sync -> accept
+        store.note_sync(1000);
+        assert!(store.check_token(&token, std::slice::from_ref(&did), 1000).is_ok());
+    }
+
+    #[test]
+    fn short_ttl_tokens_pass_without_sync() {
+        let store = RevocationStore::default();
+        let key = generate_signing_key();
+        let did = did_for_signing_key(&key);
+        let mut token = make_signed(&key, &did, vec![], vec![]);
+        token.exp = 200; // ttl 100 at now=100
+        sign_token(&mut token, &key);
+        assert!(store.check_token(&token, std::slice::from_ref(&did), 100).is_ok());
+    }
+
+    #[test]
+    fn epoch_watermark_is_monotonic() {
+        let store = RevocationStore::default();
+        store.bump_epoch("did:x", 15);
+        store.bump_epoch("did:x", 12);
+        assert_eq!(store.min_epoch("did:x"), 15);
+    }
+}

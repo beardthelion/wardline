@@ -1,0 +1,128 @@
+<img src="assets/icon.svg" width="64" height="64" alt="">
+
+# wardline
+
+Cryptographic capability delegation, synchronous boundary enforcement, and immutable provenance
+anchoring for autonomous AI agents.
+
+wardline answers three questions about every tool call an agent makes:
+
+1. **Was it allowed?** — DID/UCAN delegation chains with monotonic attenuation, signed CRL
+   revocation, and epoch watermarks (`wardline-core`).
+2. **Was it enforced?** — a synchronous HTTP/MCP proxy that verifies proof-of-possession, walks
+   the chain, and pins egress traffic through an SSRF guard (`wardline-proxy`).
+3. **Can you prove it happened?** — hash-linked execution receipts spooled into IPLD CARv1
+   archives and packaged as signed Arweave ANS-104 data items (`wardline-spool`).
+
+## Architecture
+
+```
+                        delegation chain (attenuating)
+        root operator ──────────────► orchestrator ──────────────► worker agent
+        (pinned DID)                    (did:key)                    (did:key)
+                                                                             │
+                                             POST /invoke                    │
+                                             ucan + prf + pop ◄──────────────┘
+                                                   │
+                                           ┌───────▼────────┐
+                                           │ wardline-proxy │   synchronous boundary
+                                           │                │
+                                           │ 1. PoP verify  │
+                                           │ 2. chain+CRL   │
+                                           │ 3. SSRF guard ─┼──► egress (pinned IP, no redirects)
+                                           │ 4. sign receipt│
+                                           └───────┬────────┘
+                                                   │ NDJSON over TCP/UDS
+                                           ┌───────▼────────┐
+                                           │ wardline-spool │   asynchronous provenance
+                                           │                │
+                                           │  merkle chain  │
+                                           │  CARv1 writer  ├──► ./spool/<session>.car
+                                           │  ANS-104 sign  ├──► bundler (or dry-run file)
+                                           └────────────────┘
+```
+
+Each receipt references the CID of the previous receipt in its session (`prev_cid`), forming an
+immutable execution DAG. The session CAR is packaged into a signed ANS-104 data item tagged with
+`Protocol: Wardline-Provenance-v1`, the root CID, operator DID, and step count.
+
+## Capability URIs
+
+| Scheme | Shape | Containment rule |
+| --- | --- | --- |
+| `fs` | `fs://workspace/<repo>/<subpath>` | child path must be a strict subpath; `..` rejected everywhere |
+| `git` | `git://github.com/<owner>/<repo>` | exact repo match |
+| `net` | `net://<proto>/<host>/<path-prefix>` | exact proto+host; child path within parent prefix |
+
+Abilities: `*` covers everything, `<ns>/*` covers `<ns>/<action>`, exact matches cover exact matches.
+
+Caveats (`nb`) narrow monotonically: allowlists (`allow_ext`, `allow_bins`, `tool_names`) shrink or
+stay equal, denylists (`deny_glob`) grow or stay equal, numeric ceilings (`max_bytes`, `max_cpu_sec`,
+`max_resp_kb`, `rate_per_min`) decrease or stay equal, `branch_prefix` extends, safety booleans
+(`no_force`, `require_signed`, `block_private_ip`) never flip back to false, and unknown caveats
+must be carried unchanged.
+
+## Revocation and epochs
+
+- A `SignedRevocation` is valid only when its issuer is the target token's issuer or a verified
+  ancestor in the token's proof chain, and the signature verifies.
+- `POST /epoch` bumps a root operator's `min_epoch` watermark; any token carrying
+  `"nnc": "epoch:<N>:<uuid>"` with `N < min_epoch` is immediately invalid.
+- Fail-closed watchdog: delegations with a remaining TTL over 120s are rejected when the CRL sync
+  watermark is stale.
+
+## Running
+
+```sh
+# terminal 1: provenance spooler
+WARDLINE_SPOOL_DIR=./spool \
+WARDLINE_SPOOL_LISTEN=127.0.0.1:7745 \
+WARDLINE_SPOOL_KEY=<64-hex-char-ed25519-seed> \
+cargo run -p wardline-spool
+
+# terminal 2: enforcement proxy
+WARDLINE_PORT=8080 \
+WARDLINE_ROOT_DIDS=did:key:z6Mk... \
+WARDLINE_OPERATOR_KEY=<64-hex-char-ed25519-seed> \
+WARDLINE_SPOOL_ADDR=127.0.0.1:7745 \
+cargo run -p wardline-proxy
+```
+
+### Environment variables
+
+**wardline-proxy**
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `WARDLINE_PORT` | `8080` | listen port |
+| `WARDLINE_ROOT_DIDS` | — (required) | comma-separated pinned root operator `did:key`s |
+| `WARDLINE_OPERATOR_KEY` | generated | hex ed25519 seed used to sign receipts |
+| `WARDLINE_SPOOL_ADDR` | `127.0.0.1:7745` | spooler TCP address |
+
+**wardline-spool**
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `WARDLINE_SPOOL_DIR` | `./spool` | where CAR files and dry-run ANS-104 items land |
+| `WARDLINE_SPOOL_LISTEN` | `127.0.0.1:7745` | TCP listen address |
+| `WARDLINE_SPOOL_UDS` | — | unix domain socket path (takes precedence over TCP) |
+| `WARDLINE_SPOOL_KEY` | generated | hex ed25519 seed for ANS-104 signing |
+| `WARDLINE_BUNDLER_URL` | — (dry-run) | bundler endpoint; unset writes `.ans104` files locally |
+
+### Endpoints
+
+- `POST /invoke` — `{ ucan_token, prf_tokens, pop_signature, pop_timestamp, worker_did, capability: {with, can}, params, session_id? }`
+- `POST /revoke` — `{ revocation, target_token, prf_tokens }`
+- `POST /epoch` — `{ did, epoch, ts, sig }` (signed by the operator DID)
+- `GET /health` — CRL sync freshness, epoch watermarks, spooler connectivity
+
+## Development
+
+```sh
+cargo test --workspace
+cargo clippy --workspace -- -D warnings
+```
+
+Binary encodings (CIDv1/multihash/base32, CARv1 varint framing + dag-cbor header, ANS-104
+serialization, avro tags, SHA-384 deep hash) are implemented self-contained in the workspace for
+determinism and auditability rather than pulled from external codec crates.
