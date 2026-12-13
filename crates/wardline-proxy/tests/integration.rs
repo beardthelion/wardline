@@ -596,3 +596,308 @@ async fn receipts_are_proxy_signed_and_verifiable() {
     }
     let _ = std::fs::remove_dir_all(&bed.spool_dir);
 }
+
+// ---------- MCP gateway tests ----------
+
+/// spawn a mock upstream MCP JSON-RPC server on loopback, returning its address
+async fn spawn_mock_mcp(response: Value) -> SocketAddr {
+    use axum::extract::State as AxumState;
+    use axum::routing::post;
+    use axum::Json;
+    async fn handler(AxumState(resp): AxumState<Value>, Json(_body): Json<Value>) -> Json<Value> {
+        Json(resp)
+    }
+    let app = axum::Router::new().route("/mcp", post(handler)).with_state(response);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+struct McpBed {
+    proxy_addr: SocketAddr,
+    spool_dir: std::path::PathBuf,
+    #[allow(dead_code)]
+    state: Arc<AppState>,
+}
+
+async fn start_mcp_bed(root_did: &str, upstream_url: &str, note_sync: bool) -> McpBed {
+    let spool_dir = std::env::temp_dir().join(format!("wardline-mcp-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(&spool_dir).unwrap();
+    let spool = Spooler::new(&spool_dir, generate_signing_key(), None);
+    let spool_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let spool_addr = spool_listener.local_addr().unwrap();
+    {
+        let spool = Arc::clone(&spool);
+        tokio::spawn(async move {
+            let _ = serve_tcp(spool, spool_listener).await;
+        });
+    }
+    let mut servers = std::collections::HashMap::new();
+    servers.insert("server-a".to_string(), upstream_url.to_string());
+    servers.insert("server-b".to_string(), upstream_url.to_string());
+    let state = Arc::new(
+        AppState::new(vec![root_did.to_string()], generate_signing_key(), Some(spool_addr.to_string()))
+            .with_mcp_servers(servers, true), // loopback upstreams in tests only
+    );
+    if note_sync {
+        state.store.note_sync(now_secs());
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    {
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            axum::serve(listener, router(state)).await.unwrap();
+        });
+    }
+    McpBed { proxy_addr, spool_dir, state }
+}
+
+fn mcp_body(fx: &Fixture, server: &str, tool: &str, rpc: Value, session: &str) -> Value {
+    let resource = format!("mcp://{server}/{tool}");
+    let rpc_bytes = serde_json::to_vec(&rpc).unwrap();
+    let body_hash = hex::encode(wardline_core::cidutil::sha256(&rpc_bytes));
+    let ts = now_secs();
+    let sig = sign_pop_message(&fx.leaf_key, "POST", &resource, &body_hash, ts);
+    json!({
+        "auth": {
+            "ucan_token": fx.leaf,
+            "prf_tokens": [fx.root],
+            "pop_signature": sig,
+            "pop_timestamp": ts,
+            "worker_did": fx.worker_did,
+            "session_id": session,
+        },
+        "server": server,
+        "rpc": rpc,
+    })
+}
+
+fn rpc_call(tool: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": {}}})
+}
+
+#[tokio::test]
+async fn mcp_end_to_end_tools_call_with_receipt() {
+    let upstream_response = json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "issue list"}]}});
+    let upstream = spawn_mock_mcp(upstream_response.clone()).await;
+    let upstream_url = format!("http://{upstream}/mcp");
+
+    let fx = build_fixture(
+        vec![cap("mcp://server-a/", "mcp/*")],
+        vec![cap_nb("mcp://server-a/issues", "mcp/call", json!({"tool_names": ["issues"]}))],
+        100,
+    );
+    let bed = start_mcp_bed(&fx.root_did, &upstream_url, true).await;
+    let client = reqwest::Client::new();
+
+    let body = mcp_body(&fx, "server-a", "issues", rpc_call("issues"), "sess-mcp");
+    let (status, resp) = post(&client, bed.proxy_addr, "/mcp", body).await;
+    assert_eq!(status, 200, "mcp call failed: {resp}");
+    assert_eq!(resp["result"]["content"][0]["text"], "issue list");
+
+    // receipt emitted and chained
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let car_bytes = std::fs::read(bed.spool_dir.join("sess-mcp.car")).expect("car file should exist");
+    let parsed = wardline_spool::car::read_car(&car_bytes).unwrap();
+    assert_eq!(parsed.blocks.len(), 1);
+    let _ = std::fs::remove_dir_all(&bed.spool_dir);
+}
+
+#[tokio::test]
+async fn mcp_confused_deputy_rejected() {
+    let upstream = spawn_mock_mcp(json!({"jsonrpc":"2.0","id":1,"result":{}})).await;
+    let upstream_url = format!("http://{upstream}/mcp");
+
+    // token grants server-a / tool-a only
+    let fx = build_fixture(
+        vec![cap("mcp://server-a/", "mcp/*")],
+        vec![cap("mcp://server-a/tool-a", "mcp/call")],
+        100,
+    );
+    let bed = start_mcp_bed(&fx.root_did, &upstream_url, true).await;
+    let client = reqwest::Client::new();
+
+    // legitimate call works
+    let body = mcp_body(&fx, "server-a", "tool-a", rpc_call("tool-a"), "sess-dep");
+    let (status, resp) = post(&client, bed.proxy_addr, "/mcp", body).await;
+    assert_eq!(status, 200, "legitimate call should pass: {resp}");
+
+    // replayed against server-b with a fresh pop for the server-b resource -> 403
+    let body = mcp_body(&fx, "server-b", "tool-a", rpc_call("tool-a"), "sess-dep");
+    let (status, _) = post(&client, bed.proxy_addr, "/mcp", body).await;
+    assert_eq!(status, 403);
+
+    // replayed against tool-b on the same server -> 403
+    let body = mcp_body(&fx, "server-a", "tool-b", rpc_call("tool-b"), "sess-dep");
+    let (status, _) = post(&client, bed.proxy_addr, "/mcp", body).await;
+    assert_eq!(status, 403);
+    let _ = std::fs::remove_dir_all(&bed.spool_dir);
+}
+
+#[tokio::test]
+async fn mcp_tool_names_caveat_enforced_at_runtime() {
+    let upstream = spawn_mock_mcp(json!({"jsonrpc":"2.0","id":1,"result":{}})).await;
+    let upstream_url = format!("http://{upstream}/mcp");
+
+    // leaf capability covers the whole server but tool_names narrows to a single tool
+    let fx = build_fixture(
+        vec![cap("mcp://server-a/", "mcp/*")],
+        vec![cap_nb("mcp://server-a/", "mcp/call", json!({"tool_names": ["safe_tool"]}))],
+        100,
+    );
+    let bed = start_mcp_bed(&fx.root_did, &upstream_url, true).await;
+    let client = reqwest::Client::new();
+
+    let body = mcp_body(&fx, "server-a", "safe_tool", rpc_call("safe_tool"), "sess-tn");
+    let (status, resp) = post(&client, bed.proxy_addr, "/mcp", body).await;
+    assert_eq!(status, 200, "allowlisted tool should pass: {resp}");
+
+    let body = mcp_body(&fx, "server-a", "dangerous_tool", rpc_call("dangerous_tool"), "sess-tn");
+    let (status, _) = post(&client, bed.proxy_addr, "/mcp", body).await;
+    assert_eq!(status, 403);
+    let _ = std::fs::remove_dir_all(&bed.spool_dir);
+}
+
+#[tokio::test]
+async fn tool_names_escalation_across_chain_rejected() {
+    // mid delegates tool_names ["a"]; leaf tries to widen to ["a", "b"]
+    let root_key = generate_signing_key();
+    let mid_key = generate_signing_key();
+    let leaf_key = generate_signing_key();
+    let root_did = did_for_signing_key(&root_key);
+    let mid_did = did_for_signing_key(&mid_key);
+    let leaf_did = did_for_signing_key(&leaf_key);
+    let now = now_secs();
+
+    let mut root = UcanToken {
+        ucv: "0.10.0".into(), iss: root_did.clone(), aud: mid_did.clone(),
+        nbf: now - 10, exp: now + 100, nnc: None,
+        att: vec![cap("mcp://server-a/", "mcp/*")],
+        fct: BTreeMap::new(), prf: vec![], sig: String::new(),
+    };
+    sign_token(&mut root, &root_key);
+
+    let mut mid = UcanToken {
+        ucv: "0.10.0".into(), iss: mid_did.clone(), aud: leaf_did.clone(),
+        nbf: now - 10, exp: now + 100, nnc: None,
+        att: vec![cap_nb("mcp://server-a/", "mcp/call", json!({"tool_names": ["a"]}))],
+        fct: BTreeMap::new(), prf: vec![root.cid()], sig: String::new(),
+    };
+    sign_token(&mut mid, &mid_key);
+
+    let mut leaf = UcanToken {
+        ucv: "0.10.0".into(), iss: leaf_did.clone(), aud: leaf_did.clone(),
+        nbf: now - 10, exp: now + 100, nnc: None,
+        att: vec![cap_nb("mcp://server-a/", "mcp/call", json!({"tool_names": ["a", "b"]}))],
+        fct: BTreeMap::new(), prf: vec![mid.cid()], sig: String::new(),
+    };
+    sign_token(&mut leaf, &leaf_key);
+
+    let upstream = spawn_mock_mcp(json!({"jsonrpc":"2.0","id":1,"result":{}})).await;
+    let upstream_url = format!("http://{upstream}/mcp");
+    let bed = start_mcp_bed(&root_did, &upstream_url, true).await;
+    let client = reqwest::Client::new();
+
+    let fx = Fixture {
+        root_key, leaf_key, root_did, worker_did: leaf_did, root, leaf,
+    };
+    // chain verification must reject the widened allowlist regardless of the call
+    let mut body = mcp_body(&fx, "server-a", "a", rpc_call("a"), "sess-esc-chain");
+    // mid token must be in the proof bundle for chain resolution
+    body["auth"]["prf_tokens"] = json!([fx.root, serde_json::to_value(&mid).unwrap()]);
+    let (status, _) = post(&client, bed.proxy_addr, "/mcp", body).await;
+    assert_eq!(status, 400);
+    let _ = std::fs::remove_dir_all(&bed.spool_dir);
+}
+
+#[tokio::test]
+async fn mcp_fail_closed_on_epoch_revocation_and_stale_crl() {
+    let upstream = spawn_mock_mcp(json!({"jsonrpc":"2.0","id":1,"result":{}})).await;
+    let upstream_url = format!("http://{upstream}/mcp");
+
+    // epoch revocation: token carries epoch:14 but watermark bumped to 15
+    let fx = build_fixture(
+        vec![cap("mcp://server-a/", "mcp/*")],
+        vec![cap("mcp://server-a/tool-a", "mcp/call")],
+        100,
+    );
+    let bed = start_mcp_bed(&fx.root_did, &upstream_url, true).await;
+    bed.state.store.bump_epoch(&fx.root_did, 15).unwrap();
+    let client = reqwest::Client::new();
+    let body = mcp_body(&fx, "server-a", "tool-a", rpc_call("tool-a"), "sess-epoch-mcp");
+    let (status, _) = post(&client, bed.proxy_addr, "/mcp", body).await;
+    assert_eq!(status, 403, "stale epoch token must be rejected on /mcp");
+
+    // stale CRL fail-closed: long TTL token, sync never noted
+    let fx2 = build_fixture(
+        vec![cap("mcp://server-a/", "mcp/*")],
+        vec![cap("mcp://server-a/tool-a", "mcp/call")],
+        300, // ttl > 120 -> requires fresh CRL sync
+    );
+    let bed2 = start_mcp_bed(&fx2.root_did, &upstream_url, false).await; // no note_sync
+    let body = mcp_body(&fx2, "server-a", "tool-a", rpc_call("tool-a"), "sess-stale-mcp");
+    let (status, _) = post(&client, bed2.proxy_addr, "/mcp", body).await;
+    assert_eq!(status, 503, "stale CRL must fail closed on /mcp");
+    let _ = std::fs::remove_dir_all(&bed.spool_dir);
+    let _ = std::fs::remove_dir_all(&bed2.spool_dir);
+}
+
+#[tokio::test]
+async fn net_post_private_ip_and_smuggling_rejected() {
+    // net/post against loopback: blocked even though granted
+    let fx = build_fixture(
+        vec![cap("net://http/127.0.0.1/", "net/*")],
+        vec![cap("net://http/127.0.0.1/", "net/post")],
+        100,
+    );
+    let bed = start_bed(&fx.root_did, generate_signing_key()).await;
+    let client = reqwest::Client::new();
+    let body = invoke_body(
+        &fx,
+        "net://http/127.0.0.1/",
+        "net/post",
+        json!({"port": 9, "headers": {"content-type": "application/json"}, "body": "{\"x\":1}"}),
+        "sess-post",
+    );
+    let (status, resp) = post(&client, bed.proxy_addr, "/invoke", body).await;
+    assert_eq!(status, 403, "net/post to loopback must be blocked: {resp}");
+
+    // metadata endpoint with post
+    let fx2 = build_fixture(
+        vec![cap("net://http/169.254.169.254/", "net/*")],
+        vec![cap("net://http/169.254.169.254/", "net/post")],
+        100,
+    );
+    let body = invoke_body(&fx2, "net://http/169.254.169.254/", "net/post", json!({"body": "x"}), "sess-post2");
+    let (status, _) = post(&client, bed.proxy_addr, "/invoke", body).await;
+    assert_eq!(status, 403);
+
+    // userinfo smuggling in a post capability is rejected before any network activity
+    let fx3 = build_fixture(
+        vec![cap("net://http/example.com/", "net/*")],
+        vec![cap("net://http/example.com/", "net/post")],
+        100,
+    );
+    let smuggled = "net://http/example.com@127.0.0.1/";
+    let params = json!({"body": "x"});
+    let body_hash = hex::encode(wardline_core::cidutil::sha256(&serde_json::to_vec(&params).unwrap()));
+    let ts = now_secs();
+    let sig = sign_pop_message(&fx3.leaf_key, "POST", smuggled, &body_hash, ts);
+    let body = json!({
+        "ucan_token": fx3.leaf,
+        "prf_tokens": [fx3.root],
+        "pop_signature": sig,
+        "pop_timestamp": ts,
+        "worker_did": fx3.worker_did,
+        "capability": { "with": smuggled, "can": "net/post" },
+        "params": params,
+        "session_id": "sess-smuggle-post",
+    });
+    let (status, _) = post(&client, bed.proxy_addr, "/invoke", body).await;
+    assert!(status == 400 || status == 403, "smuggled post must be rejected");
+    let _ = std::fs::remove_dir_all(&bed.spool_dir);
+}

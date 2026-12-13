@@ -136,26 +136,17 @@ pub fn resource_contained(parent: &str, child: &str) -> Result<bool, WardlineErr
             Ok(p_rest.trim_end_matches('/') == c_rest.trim_end_matches('/'))
         }
         "net" => {
-            // net://<proto>/<target-host>/<path-prefix>
-            fn parse(rest: &str) -> Option<(&str, &str, &str)> {
-                let mut it = rest.splitn(3, '/');
-                let proto = it.next()?;
-                let host = it.next()?;
-                let path = it.next().unwrap_or("");
-                Some((proto, host, path))
-            }
-            let (Some((p_proto, p_host, p_path)), Some((c_proto, c_host, c_path))) =
-                (parse(p_rest), parse(c_rest))
-            else {
-                return Ok(false);
-            };
-            if p_proto != c_proto || p_host != c_host {
-                return Ok(false);
-            }
-            if p_path.is_empty() {
-                return Ok(true);
-            }
-            Ok(path_is_subpath(p_path, c_path) || p_path.trim_end_matches('/') == c_path.trim_end_matches('/'))
+            // net://<proto>/<target-host>[:port]/<path-prefix> — strict shared parser:
+            // rejects userinfo smuggling, query/fragment smuggling, empty hosts, traversal.
+            let parent_parsed = crate::neturi::ParsedNetUri::parse(parent)?;
+            let child_parsed = crate::neturi::ParsedNetUri::parse(child)?;
+            Ok(crate::neturi::net_uri_contained(&parent_parsed, &child_parsed))
+        }
+        "mcp" => {
+            // mcp://<server-id>/<tool-or-prefix> — exact server match, tool prefix containment
+            let parent_parsed = crate::neturi::ParsedMcpUri::parse(parent)?;
+            let child_parsed = crate::neturi::ParsedMcpUri::parse(child)?;
+            Ok(crate::neturi::mcp_uri_contained(&parent_parsed, &child_parsed))
         }
         other => Err(WardlineError::Attenuation(format!(
             "unsupported capability scheme '{other}'"

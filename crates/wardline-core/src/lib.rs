@@ -17,7 +17,7 @@ pub use chain::{
     collect_ancestry, did_key_to_verifying_key, sign_pop_message, sign_token, verify_chain,
     verify_pop_signature, verify_token_signature, verifying_key_to_did,
 };
-pub use neturi::{net_uri_contained, ParsedNetUri};
+pub use neturi::{mcp_uri_contained, net_uri_contained, ParsedMcpUri, ParsedNetUri};
 pub use revocation::{
     verify_epoch_update, verify_revocation_signature, RevocationStore, SignedEpochUpdate,
     SignedRevocation,

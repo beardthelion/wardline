@@ -84,6 +84,13 @@ pub fn ip_is_public(ip: &IpAddr) -> bool {
 /// resolution error or the absence of a public address is a hard error, and if ANY resolved
 /// address is non-public the target is rejected (DNS rebinding hedge).
 pub async fn resolve_public(host: &str, port: u16) -> Result<SocketAddr, SsrfError> {
+    resolve_host(host, port, true).await
+}
+
+/// Resolve a host with optional private-IP enforcement. `require_public` must stay `true` for
+/// attacker-influenced targets; operator-pinned upstreams (e.g. configured MCP servers) may
+/// explicitly opt out for loopback/internal deployments.
+pub async fn resolve_host(host: &str, port: u16, require_public: bool) -> Result<SocketAddr, SsrfError> {
     let lookup = format!("{host}:{port}");
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&lookup)
         .await
@@ -92,15 +99,40 @@ pub async fn resolve_public(host: &str, port: u16) -> Result<SocketAddr, SsrfErr
     if addrs.is_empty() {
         return Err(SsrfError::Dns { host: host.into(), reason: "no addresses".into() });
     }
-    for addr in &addrs {
-        if !ip_is_public(&addr.ip()) {
-            return Err(SsrfError::BlockedIp(addr.ip()));
+    if require_public {
+        for addr in &addrs {
+            if !ip_is_public(&addr.ip()) {
+                return Err(SsrfError::BlockedIp(addr.ip()));
+            }
         }
     }
     addrs
         .first()
         .copied()
         .ok_or_else(|| SsrfError::Dns { host: host.into(), reason: "no addresses".into() })
+}
+
+/// Read a response body stream with a hard byte ceiling. Returns (bytes, truncated); when the
+/// ceiling is hit the stream is dropped immediately so the rest is never buffered.
+pub async fn read_bounded<S, E>(mut stream: S, max_bytes: u64) -> Result<(Vec<u8>, bool), SsrfError>
+where
+    S: futures_util::Stream<Item = Result<bytes::Bytes, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    use futures_util::StreamExt;
+    let mut body = Vec::new();
+    let mut truncated = false;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| SsrfError::InvalidUrl(format!("body read failed: {e}")))?;
+        let remaining = max_bytes.saturating_sub(body.len() as u64) as usize;
+        if chunk.len() > remaining {
+            body.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break; // hard ceiling: abort before buffering the rest
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok((body, truncated))
 }
 
 /// Build a reqwest client that pins `host` to the validated socket address and never follows
@@ -144,40 +176,84 @@ pub fn map_net_uri_to_url(
     Ok((url, parsed.host.clone(), port))
 }
 
+/// HTTP method for proxied egress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinnedMethod {
+    Get,
+    Post,
+}
+
 /// Fetch a URL through the SSRF guard: resolve + classify + pin the socket, disable redirects,
-/// and stream the response body with a hard byte ceiling so oversized responses are aborted
-/// before they are fully buffered in memory.
+/// forward an allowlisted set of request headers and an optional body, and stream the response
+/// with a hard byte ceiling so oversized responses are aborted before buffering into memory.
+#[allow(clippy::too_many_arguments)]
 pub async fn fetch_pinned(
     parsed: &wardline_core::ParsedNetUri,
     request_path: &str,
     default_port: u16,
     max_bytes: u64,
+    method: PinnedMethod,
+    headers: &[(String, String)],
+    body: Option<bytes::Bytes>,
+    require_public: bool,
 ) -> Result<PinnedFetchResult, SsrfError> {
-    use futures_util::StreamExt;
-
     let (url, host, port) = map_net_uri_to_url(parsed, request_path, default_port)?;
-    let addr = resolve_public(&host, port).await?;
+    let addr = resolve_host(&host, port, require_public).await?;
     let client = pinned_client(&host, addr)?;
-    let resp = client
-        .get(url)
+    let mut builder = match method {
+        PinnedMethod::Get => client.get(url),
+        PinnedMethod::Post => client.post(url),
+    };
+    for (name, value) in headers {
+        builder = builder.header(name, value);
+    }
+    if let Some(body) = body {
+        builder = builder.body(body);
+    }
+    let resp = builder
         .send()
         .await
         .map_err(|e| SsrfError::InvalidUrl(format!("egress failed: {e}")))?;
     let status = resp.status().as_u16();
+    let (body, truncated) = read_bounded(resp.bytes_stream(), max_bytes).await?;
+    Ok(PinnedFetchResult {
+        status,
+        body: bytes::Bytes::from(body),
+        truncated,
+        pinned_addr: addr,
+    })
+}
 
-    let mut body = Vec::new();
-    let mut truncated = false;
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| SsrfError::InvalidUrl(format!("body read failed: {e}")))?;
-        let remaining = max_bytes.saturating_sub(body.len() as u64) as usize;
-        if chunk.len() as u64 > remaining as u64 {
-            body.extend_from_slice(&chunk[..remaining]);
-            truncated = true;
-            break; // hard ceiling: abort before buffering the rest
-        }
-        body.extend_from_slice(&chunk);
+/// POST JSON to an operator-configured upstream URL (e.g. an MCP server) through the same
+/// pinning machinery: DNS resolved up front, socket pinned into the client, redirects disabled,
+/// response streamed with a hard byte ceiling. Unlike egress, the target comes from operator
+/// configuration rather than caller input; `require_public` controls private-IP enforcement.
+pub async fn fetch_url_pinned(
+    url: &str,
+    max_bytes: u64,
+    headers: &[(String, String)],
+    body: bytes::Bytes,
+    require_public: bool,
+) -> Result<PinnedFetchResult, SsrfError> {
+    let parsed = url::Url::parse(url).map_err(|e| SsrfError::InvalidUrl(e.to_string()))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| SsrfError::InvalidUrl("url has no host".into()))?
+        .to_string();
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let addr = resolve_host(&host, port, require_public).await?;
+    let client = pinned_client(&host, addr)?;
+    let mut builder = client.post(parsed.as_str());
+    for (name, value) in headers {
+        builder = builder.header(name, value);
     }
+    let resp = builder
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| SsrfError::InvalidUrl(format!("upstream failed: {e}")))?;
+    let status = resp.status().as_u16();
+    let (body, truncated) = read_bounded(resp.bytes_stream(), max_bytes).await?;
     Ok(PinnedFetchResult {
         status,
         body: bytes::Bytes::from(body),
@@ -216,6 +292,26 @@ mod tests {
         for ip in allowed {
             assert!(ip_is_public(&ip.parse().unwrap()), "{ip} should be allowed");
         }
+    }
+
+    #[tokio::test]
+    async fn read_bounded_enforces_ceiling() {
+        use bytes::Bytes;
+        let chunks: Vec<Result<Bytes, std::io::Error>> = vec![
+            Ok(Bytes::from(vec![0u8; 1024])),
+            Ok(Bytes::from(vec![0u8; 1024])),
+            Ok(Bytes::from(vec![0u8; 1024])),
+        ];
+        let stream = futures_util::stream::iter(chunks);
+        let (body, truncated) = read_bounded(stream, 2500).await.unwrap();
+        assert_eq!(body.len(), 2500);
+        assert!(truncated);
+
+        let chunks: Vec<Result<Bytes, std::io::Error>> = vec![Ok(Bytes::from(vec![0u8; 100]))];
+        let stream = futures_util::stream::iter(chunks);
+        let (body, truncated) = read_bounded(stream, 2500).await.unwrap();
+        assert_eq!(body.len(), 100);
+        assert!(!truncated);
     }
 
     #[tokio::test]

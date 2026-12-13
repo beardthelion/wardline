@@ -52,7 +52,8 @@ immutable execution DAG. The session CAR is packaged into a signed ANS-104 data 
 | --- | --- | --- |
 | `fs` | `fs://workspace/<repo>/<subpath>` | child path must be a strict subpath; `..` rejected everywhere |
 | `git` | `git://github.com/<owner>/<repo>` | exact repo match |
-| `net` | `net://<proto>/<host>/<path-prefix>` | exact proto+host; child path within parent prefix |
+| `net` | `net://<proto>/<host>[:port]/<path-prefix>` | exact proto+host+port; child path within parent prefix |
+| `mcp` | `mcp://<server-id>/<tool-or-prefix>` | exact server id; child tool within parent tool prefix |
 
 Abilities: `*` covers everything, `<ns>/*` covers `<ns>/<action>`, exact matches cover exact matches.
 
@@ -98,6 +99,8 @@ cargo run -p wardline-proxy
 | `WARDLINE_ROOT_DIDS` | — (required) | comma-separated pinned root operator `did:key`s |
 | `WARDLINE_PROXY_KEY_HEX` | generated | hex ed25519 seed used to sign receipts (`WARDLINE_OPERATOR_KEY` accepted for compat) |
 | `WARDLINE_SPOOL_ADDR` | `127.0.0.1:7745` | spooler TCP address |
+| `WARDLINE_MCP_SERVERS` | — | comma-separated `server-id=upstream-url` pairs for `/mcp` forwarding |
+| `WARDLINE_MCP_ALLOW_PRIVATE` | unset | `1` allows private/loopback MCP upstreams (dev/test only) |
 
 **wardline-spool**
 
@@ -113,6 +116,15 @@ cargo run -p wardline-proxy
 ### Endpoints
 
 - `POST /invoke` — `{ ucan_token, prf_tokens, pop_signature, pop_timestamp, worker_did, capability: {with, can}, params, session_id? }`
+  - `net/get` and `net/post` are executed through the SSRF guard: `params.path`, `params.port`,
+    `params.headers` (allowlisted: `content-type`, `accept`, `authorization`, `user-agent`,
+    `x-*`), and `params.body` / `params.body_b64` are forwarded; responses return `status`,
+    `body` (utf8) or `body_b64`, `body_sha256`, `body_len`, `truncated`, `pinned_addr`.
+- `POST /mcp` — MCP JSON-RPC gateway: `{ auth: {ucan_token, prf_tokens, pop_signature, pop_timestamp, worker_did, session_id?}, server, rpc }`
+  where `rpc` is a `tools/list` or `tools/call` request. PoP signs the canonical rpc bytes against
+  `mcp://<server>/<tool>`; the chain, CRL/epoch watermarks and `tool_names` caveats are verified
+  before the request is forwarded to the operator-pinned upstream. Every `tools/call` emits a
+  signed hash-linked receipt.
 - `POST /revoke` — `{ revocation, target_token, prf_tokens }`
 - `POST /epoch` — `{ did, epoch, ts, sig }` (signed by the operator DID)
 - `GET /health` — CRL sync freshness, epoch watermarks, spooler connectivity

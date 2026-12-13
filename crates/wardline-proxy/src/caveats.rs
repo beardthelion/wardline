@@ -134,6 +134,22 @@ pub fn enforce_runtime_caveats(
         }
     }
 
+    if cap.with.starts_with("mcp://") {
+        let tool_names = str_list(nb.get("tool_names"));
+        if !tool_names.is_empty() {
+            let tool = params
+                .get("name")
+                .or_else(|| params.get("tool"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !tool_names.iter().any(|t| t == tool) {
+                return Err(CaveatError::Violation(format!(
+                    "tool_names: tool '{tool}' is not in the allowlist"
+                )));
+            }
+        }
+    }
+
     if cap.with.starts_with("git://") {
         if let Some(prefix) = nb.get("branch_prefix").and_then(Value::as_str) {
             let branch = params.get("branch").and_then(Value::as_str).unwrap_or("");
@@ -220,6 +236,14 @@ mod tests {
         assert!(enforce_runtime_caveats(&cap, &json!({"branch": "main"})).is_err());
         assert!(enforce_runtime_caveats(&cap, &json!({"branch": "agent-fix/x", "force": true})).is_err());
         assert!(enforce_runtime_caveats(&cap, &json!({"branch": "agent-fix/x", "signed": false})).is_err());
+    }
+
+    #[test]
+    fn mcp_tool_names() {
+        let cap = cap_with_nb("mcp://github/", json!({"tool_names": ["list_issues", "get_issue"]}));
+        assert!(enforce_runtime_caveats(&cap, &json!({"name": "list_issues"})).is_ok());
+        assert!(enforce_runtime_caveats(&cap, &json!({"name": "delete_repo"})).is_err());
+        assert!(enforce_runtime_caveats(&cap, &json!({})).is_err());
     }
 
     #[test]

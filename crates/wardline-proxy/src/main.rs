@@ -34,7 +34,22 @@ async fn main() {
     };
     let spool_addr = std::env::var("WARDLINE_SPOOL_ADDR").ok().or(Some("127.0.0.1:7745".to_string()));
 
-    let state = Arc::new(AppState::new(root_dids, operator_key, spool_addr));
+    // WARDLINE_MCP_SERVERS=server-a=https://mcp.example.com/rpc,server-b=http://10.0.0.1:3000/mcp
+    let mcp_servers: std::collections::HashMap<String, String> = std::env::var("WARDLINE_MCP_SERVERS")
+        .unwrap_or_default()
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .filter_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            Some((k.trim().to_string(), v.trim().to_string()))
+        })
+        .collect();
+    let mcp_allow_private = std::env::var("WARDLINE_MCP_ALLOW_PRIVATE").ok().as_deref() == Some("1");
+    if mcp_allow_private {
+        eprintln!("WARNING: WARDLINE_MCP_ALLOW_PRIVATE=1 — private/loopback MCP upstreams allowed (dev/test only)");
+    }
+
+    let state = Arc::new(AppState::new(root_dids, operator_key, spool_addr).with_mcp_servers(mcp_servers, mcp_allow_private));
     state.store.note_sync(now_secs());
 
     // CRL sync watchdog feeder: in production this is where the signed CRL is re-fetched from the

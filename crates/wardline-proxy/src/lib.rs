@@ -27,7 +27,6 @@ use wardline_core::{capability_granted, find_granting_capability, WardlineError}
 use wardline_core::UcanToken;
 
 use receipt::{ReceiptEmitter, SessionTracker, ToolReceipt};
-use ssrf::fetch_pinned;
 
 pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).expect("system clock before epoch").as_secs()
@@ -41,6 +40,10 @@ pub struct AppState {
     pub tracker: SessionTracker,
     pub spool_connected: AtomicBool,
     pub max_resp_kb: u64,
+    /// server-id -> upstream URL for MCP JSON-RPC forwarding (operator-pinned configuration)
+    pub mcp_servers: std::collections::HashMap<String, String>,
+    /// allow private/loopback MCP upstreams (dev/test; keep false in production)
+    pub mcp_allow_private: bool,
 }
 
 impl AppState {
@@ -53,7 +56,15 @@ impl AppState {
             tracker: SessionTracker::default(),
             spool_connected: AtomicBool::new(false),
             max_resp_kb: 256,
+            mcp_servers: std::collections::HashMap::new(),
+            mcp_allow_private: false,
         }
+    }
+
+    pub fn with_mcp_servers(mut self, servers: std::collections::HashMap<String, String>, allow_private: bool) -> Self {
+        self.mcp_servers = servers;
+        self.mcp_allow_private = allow_private;
+        self
     }
 }
 
@@ -117,6 +128,7 @@ pub struct HealthResponse {
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/invoke", post(invoke_handler))
+        .route("/mcp", post(mcp_handler))
         .route("/revoke", post(revoke_handler))
         .route("/epoch", post(epoch_handler))
         .route("/health", get(health_handler))
@@ -203,71 +215,83 @@ pub struct InvokeOutcome {
 }
 
 /// The enforcement pipeline, factored out of the HTTP handler for integration testing.
-pub async fn enforce_invoke(state: &Arc<AppState>, req: &InvokeRequest) -> Result<InvokeOutcome, (StatusCode, Json<Value>)> {
-    let now = now_secs();
+/// Shared auth verification for `/invoke` and `/mcp`: PoP, audience binding, chain, revocation,
+/// capability grant, and runtime caveats. Returns the runtime limits of the granting capability.
+#[allow(clippy::too_many_arguments)]
+fn verify_delegation(
+    state: &Arc<AppState>,
+    ucan_token: &UcanToken,
+    prf_tokens: &[UcanToken],
+    worker_did: &str,
+    pop_signature: &str,
+    pop_timestamp: u64,
+    resource: &str,
+    can: &str,
+    body_sha256: &str,
+    caveat_params: &Value,
+    now: u64,
+) -> Result<caveats::RuntimeLimits, (StatusCode, Json<Value>)> {
     let fail = |e: WardlineError| err_response(wardline_status(&e), e);
 
-    // 0. reject traversal outright before anything else
-    if req.capability.with.split('/').any(|s| s == "..") {
+    if resource.split('/').any(|s| s == "..") {
         return Err(err_response(StatusCode::BAD_REQUEST, "path traversal in capability URI"));
     }
 
     // 1. worker proof-of-possession over (method, resource, body hash, timestamp)
-    let params_bytes = serde_json::to_vec(&req.params).expect("params serialization is infallible");
-    let body_sha256 = sha256_hex(&params_bytes);
-    verify_pop_signature(
-        &req.worker_did,
-        "POST",
-        &req.capability.with,
-        &body_sha256,
-        req.pop_timestamp,
-        &req.pop_signature,
-        now,
-        30,
-    )
-    .map_err(fail)?;
+    verify_pop_signature(worker_did, "POST", resource, body_sha256, pop_timestamp, pop_signature, now, 30)
+        .map_err(fail)?;
 
     // the pop signer must be the leaf token audience — the delegatee exercising the capability
-    if req.ucan_token.aud != req.worker_did {
+    if ucan_token.aud != worker_did {
         return Err(err_response(
             StatusCode::FORBIDDEN,
-            format!("worker {} is not the leaf token audience {}", req.worker_did, req.ucan_token.aud),
+            format!("worker {worker_did} is not the leaf token audience {}", ucan_token.aud),
         ));
     }
 
     // 2. full chain verification: signatures, time validity, monotonic attenuation, pinned root
-    verify_chain(&req.ucan_token, &req.prf_tokens, &state.root_dids, now).map_err(fail)?;
+    verify_chain(ucan_token, prf_tokens, &state.root_dids, now).map_err(fail)?;
 
     // revocation / epoch / sync watchdog over the token plus its issuer ancestry
-    let ancestry = collect_ancestry(&req.ucan_token, &req.prf_tokens).map_err(fail)?;
+    let ancestry = collect_ancestry(ucan_token, prf_tokens).map_err(fail)?;
     let issuers: Vec<String> = ancestry.into_iter().collect();
-    state.store.check_token(&req.ucan_token, &issuers, now).map_err(fail)?;
+    state.store.check_token(ucan_token, &issuers, now).map_err(fail)?;
 
     // the leaf token must actually grant the requested capability
-    capability_granted(&req.ucan_token, &req.capability.with, &req.capability.can).map_err(fail)?;
+    capability_granted(ucan_token, resource, can).map_err(fail)?;
 
     // 3. runtime caveat enforcement against the concrete params before any execution
-    let granting = find_granting_capability(&req.ucan_token, &req.capability.with, &req.capability.can)
+    let granting = find_granting_capability(ucan_token, resource, can)
         .ok_or_else(|| err_response(StatusCode::FORBIDDEN, "capability not granted"))?;
-    let limits = caveats::enforce_runtime_caveats(granting, &req.params)
+    let limits = caveats::enforce_runtime_caveats(granting, caveat_params)
         .map_err(|e| err_response(StatusCode::FORBIDDEN, e))?;
+    Ok(limits)
+}
 
-    // 4. execute within the boundary (net:// capabilities go through the SSRF egress guard)
-    let output = execute_capability(state, req, &limits).await?;
-
-    // 5. emit the signed tool receipt to the spooler
-    let session_id = req.session_id.clone().unwrap_or_else(random_session_id);
+/// Sign a hash-linked receipt and emit it to the spooler. Returns (receipt cid, session id, seq).
+#[allow(clippy::too_many_arguments)]
+async fn emit_receipt(
+    state: &Arc<AppState>,
+    session_id: Option<&str>,
+    worker_did: &str,
+    auth_ucan_cid: &str,
+    with: &str,
+    can: &str,
+    input_sha256: &str,
+    output_bytes: &[u8],
+    now: u64,
+) -> (String, String, u64) {
+    let session_id = session_id.map(str::to_string).unwrap_or_else(random_session_id);
     let (seq, prev_cid) = state.tracker.next(&session_id);
-    let output_bytes = serde_json::to_vec(&output).expect("output serialization is infallible");
     let mut receipt = ToolReceipt {
         session_id: session_id.clone(),
         seq,
         prev_cid,
-        actor_did: req.worker_did.clone(),
-        auth_ucan_cid: req.ucan_token.cid(),
-        capability: json!({ "with": req.capability.with, "can": req.capability.can }),
-        input_sha256: body_sha256,
-        output_sha256: sha256_hex(&output_bytes),
+        actor_did: worker_did.to_string(),
+        auth_ucan_cid: auth_ucan_cid.to_string(),
+        capability: json!({ "with": with, "can": can }),
+        input_sha256: input_sha256.to_string(),
+        output_sha256: sha256_hex(output_bytes),
         ts: now,
         signer_did: wardline_core::verifying_key_to_did(&state.operator_key.verifying_key()),
         sig: String::new(),
@@ -287,6 +311,46 @@ pub async fn enforce_invoke(state: &Arc<AppState>, req: &InvokeRequest) -> Resul
             }
         }
     }
+    (cid, session_id, seq)
+}
+
+pub async fn enforce_invoke(state: &Arc<AppState>, req: &InvokeRequest) -> Result<InvokeOutcome, (StatusCode, Json<Value>)> {
+    let now = now_secs();
+
+    let params_bytes = serde_json::to_vec(&req.params).expect("params serialization is infallible");
+    let body_sha256 = sha256_hex(&params_bytes);
+
+    let limits = verify_delegation(
+        state,
+        &req.ucan_token,
+        &req.prf_tokens,
+        &req.worker_did,
+        &req.pop_signature,
+        req.pop_timestamp,
+        &req.capability.with,
+        &req.capability.can,
+        &body_sha256,
+        &req.params,
+        now,
+    )?;
+
+    // 4. execute within the boundary (net:// capabilities go through the SSRF egress guard)
+    let output = execute_capability(state, req, &limits).await?;
+
+    // 5. emit the signed tool receipt to the spooler
+    let output_bytes = serde_json::to_vec(&output).expect("output serialization is infallible");
+    let (cid, session_id, seq) = emit_receipt(
+        state,
+        req.session_id.as_deref(),
+        &req.worker_did,
+        &req.ucan_token.cid(),
+        &req.capability.with,
+        &req.capability.can,
+        &body_sha256,
+        &output_bytes,
+        now,
+    )
+    .await;
 
     Ok(InvokeOutcome { output, receipt_cid: cid, session_id, seq })
 }
@@ -318,6 +382,14 @@ async fn execute_capability(
     }))
 }
 
+/// Headers a caller may forward through the egress proxy. Everything else (hop-by-hop headers,
+/// Host, Connection, etc.) is stripped. `x-` extension headers are allowed by prefix.
+fn header_allowlisted(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    matches!(n.as_str(), "content-type" | "accept" | "authorization" | "user-agent" | "accept-encoding")
+        || n.starts_with("x-")
+}
+
 async fn execute_net(
     state: &Arc<AppState>,
     req: &InvokeRequest,
@@ -333,26 +405,209 @@ async fn execute_net(
         .unwrap_or("")
         .to_string();
     let default_port = if parsed.scheme == "https" { 443 } else { 80 };
+    let method = match req.capability.can.as_str() {
+        "net/get" => ssrf::PinnedMethod::Get,
+        "net/post" => ssrf::PinnedMethod::Post,
+        other => {
+            return Err(err_response(
+                StatusCode::BAD_REQUEST,
+                format!("unsupported network ability '{other}'"),
+            ))
+        }
+    };
+
+    // forward only allowlisted headers from params.headers
+    let mut headers: Vec<(String, String)> = Vec::new();
+    if let Some(obj) = req.params.get("headers").and_then(Value::as_object) {
+        for (name, value) in obj {
+            if let Some(v) = value.as_str() {
+                if header_allowlisted(name) {
+                    headers.push((name.clone(), v.to_string()));
+                }
+            }
+        }
+    }
+
+    // optional request body for POST: utf8 string or base64
+    use base64::Engine;
+    let body: Option<bytes::Bytes> = if let Some(s) = req.params.get("body").and_then(Value::as_str) {
+        Some(bytes::Bytes::from(s.to_string()))
+    } else if let Some(b64) = req.params.get("body_b64").and_then(Value::as_str) {
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| err_response(StatusCode::BAD_REQUEST, format!("bad body_b64: {e}")))?;
+        Some(bytes::Bytes::from(raw))
+    } else {
+        None
+    };
 
     // caveat ceiling overrides the proxy-wide default
     let max_kb = limits.max_resp_kb.unwrap_or(state.max_resp_kb);
-    let result = fetch_pinned(&parsed, &path, default_port, max_kb * 1024)
-        .await
-        .map_err(|e| {
-            let status = match &e {
-                ssrf::SsrfError::BlockedIp(_) => StatusCode::FORBIDDEN,
-                ssrf::SsrfError::InvalidUrl(_) => StatusCode::BAD_GATEWAY,
-                ssrf::SsrfError::Dns { .. } => StatusCode::BAD_GATEWAY,
-            };
-            err_response(status, e)
-        })?;
-    Ok(json!({
+    let result = ssrf::fetch_pinned(
+        &parsed,
+        &path,
+        default_port,
+        max_kb * 1024,
+        method,
+        &headers,
+        body,
+        true, // egress targets are attacker-influenced: private IPs always blocked
+    )
+    .await
+    .map_err(|e| {
+        let status = match &e {
+            ssrf::SsrfError::BlockedIp(_) => StatusCode::FORBIDDEN,
+            ssrf::SsrfError::InvalidUrl(_) => StatusCode::BAD_GATEWAY,
+            ssrf::SsrfError::Dns { .. } => StatusCode::BAD_GATEWAY,
+        };
+        err_response(status, e)
+    })?;
+
+    // return the bounded payload so callers can actually use proxied responses
+    let mut out = json!({
         "status": result.status,
         "body_sha256": sha256_hex(&result.body),
         "body_len": result.body.len(),
         "truncated": result.truncated,
         "pinned_addr": result.pinned_addr.to_string(),
-    }))
+    });
+    match std::str::from_utf8(&result.body) {
+        Ok(text) => {
+            out["body"] = json!(text);
+        }
+        Err(_) => {
+            out["body_b64"] = json!(base64::engine::general_purpose::STANDARD.encode(&result.body));
+        }
+    }
+    Ok(out)
+}
+
+
+#[derive(Debug, Deserialize)]
+pub struct McpAuth {
+    pub ucan_token: UcanToken,
+    #[serde(default)]
+    pub prf_tokens: Vec<UcanToken>,
+    pub pop_signature: String,
+    pub pop_timestamp: u64,
+    pub worker_did: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct McpRequest {
+    pub auth: McpAuth,
+    /// operator-configured MCP server id
+    pub server: String,
+    /// the JSON-RPC request envelope (method `tools/list` or `tools/call`)
+    pub rpc: Value,
+}
+
+fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+async fn mcp_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<McpRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    let now = now_secs();
+    let rpc = &req.rpc;
+    let id = rpc.get("id").cloned().unwrap_or(Value::Null);
+    let method = rpc.get("method").and_then(Value::as_str).unwrap_or("");
+    let rpc_params = rpc.get("params").cloned().unwrap_or(json!({}));
+
+    if method != "tools/list" && method != "tools/call" {
+        return Err(err_response(
+            StatusCode::BAD_REQUEST,
+            format!("unsupported mcp method '{method}'"),
+        ));
+    }
+
+    // capability shape: mcp://<server>/<tool> — for tools/list the empty tool path covers the server
+    let (can, tool) = match method {
+        "tools/call" => {
+            let name = rpc_params
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| err_response(StatusCode::BAD_REQUEST, "tools/call missing params.name"))?;
+            ("mcp/call", name.to_string())
+        }
+        _ => ("mcp/list", String::new()),
+    };
+    let resource = format!("mcp://{}/{}", req.server, tool);
+    // validate the constructed capability uri with the strict parser (rejects traversal etc.)
+    wardline_core::ParsedMcpUri::parse(&resource)
+        .map_err(|e| err_response(StatusCode::BAD_REQUEST, e))?;
+
+    // the upstream must be operator-configured before any auth work is forwarded
+    let upstream = state.mcp_servers.get(&req.server).cloned().ok_or_else(|| {
+        err_response(StatusCode::BAD_REQUEST, format!("unknown mcp server '{}'", req.server))
+    })?;
+
+    // pop binds worker, resource, rpc body hash and timestamp
+    let rpc_bytes = serde_json::to_vec(rpc).expect("rpc serialization is infallible");
+    let body_sha256 = sha256_hex(&rpc_bytes);
+
+    let limits = verify_delegation(
+        &state,
+        &req.auth.ucan_token,
+        &req.auth.prf_tokens,
+        &req.auth.worker_did,
+        &req.auth.pop_signature,
+        req.auth.pop_timestamp,
+        &resource,
+        can,
+        &body_sha256,
+        &rpc_params,
+        now,
+    )?;
+
+    // forward upstream through the pinning client (no redirects, streaming ceiling)
+    let max_kb = limits.max_resp_kb.unwrap_or(state.max_resp_kb);
+    let upstream_headers = vec![
+        ("content-type".to_string(), "application/json".to_string()),
+        ("accept".to_string(), "application/json".to_string()),
+    ];
+    let result = ssrf::fetch_url_pinned(
+        &upstream,
+        max_kb * 1024,
+        &upstream_headers,
+        bytes::Bytes::from(rpc_bytes.clone()),
+        !state.mcp_allow_private,
+    )
+    .await
+    .map_err(|e| {
+        let status = match &e {
+            ssrf::SsrfError::BlockedIp(_) => StatusCode::FORBIDDEN,
+            _ => StatusCode::BAD_GATEWAY,
+        };
+        err_response(status, e)
+    })?;
+
+    let output: Value = serde_json::from_slice(&result.body).unwrap_or_else(|_| {
+        jsonrpc_error(id.clone(), -32000, "upstream returned non-json or truncated payload")
+    });
+
+    // emit a signed receipt for every proxied tools/call
+    if can == "mcp/call" {
+        let output_bytes = serde_json::to_vec(&output).expect("output serialization is infallible");
+        emit_receipt(
+            &state,
+            req.auth.session_id.as_deref(),
+            &req.auth.worker_did,
+            &req.auth.ucan_token.cid(),
+            &resource,
+            can,
+            &body_sha256,
+            &output_bytes,
+            now,
+        )
+        .await;
+    }
+
+    Ok(Json(output))
 }
 
 async fn invoke_handler(
