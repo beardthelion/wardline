@@ -82,6 +82,10 @@ struct TestBed {
 }
 
 async fn start_bed(root_did: &str, operator_key: SigningKey) -> TestBed {
+    start_bed_cfg(root_did, operator_key, false).await
+}
+
+async fn start_bed_cfg(root_did: &str, operator_key: SigningKey, net_allow_private: bool) -> TestBed {
     // spooler on an ephemeral port
     let spool_dir = std::env::temp_dir().join(format!("wardline-it-{}", rand::random::<u64>()));
     std::fs::create_dir_all(&spool_dir).unwrap();
@@ -95,11 +99,13 @@ async fn start_bed(root_did: &str, operator_key: SigningKey) -> TestBed {
         });
     }
 
-    let state = Arc::new(AppState::new(
+    let mut app = AppState::new(
         vec![root_did.to_string()],
         operator_key,
         Some(spool_addr.to_string()),
-    ));
+    );
+    app.net_allow_private = net_allow_private;
+    let state = Arc::new(app);
     state.store.note_sync(now_secs());
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -899,5 +905,158 @@ async fn net_post_private_ip_and_smuggling_rejected() {
     });
     let (status, _) = post(&client, bed.proxy_addr, "/invoke", body).await;
     assert!(status == 400 || status == 403, "smuggled post must be rejected");
+    let _ = std::fs::remove_dir_all(&bed.spool_dir);
+}
+
+#[tokio::test]
+async fn mcp_list_skips_tool_names_caveat() {
+    let upstream = spawn_mock_mcp(json!({"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"issues"}]}})).await;
+    let upstream_url = format!("http://{upstream}/mcp");
+
+    // whole-server grant narrowed by tool_names: listing is not a tool call, so it must pass
+    let fx = build_fixture(
+        vec![cap("mcp://server-a/", "mcp/*")],
+        vec![cap_nb("mcp://server-a/", "mcp/*", json!({"tool_names": ["issues"]}))],
+        100,
+    );
+    let bed = start_mcp_bed(&fx.root_did, &upstream_url, true).await;
+    let client = reqwest::Client::new();
+
+    // tools/list: no params.name exists, the caveat must not apply -> 200
+    let list_rpc = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+    let body = mcp_body(&fx, "server-a", "", list_rpc, "sess-list-tn");
+    let (status, resp) = post(&client, bed.proxy_addr, "/mcp", body).await;
+    assert_eq!(status, 200, "tools/list must not be gated by tool_names: {resp}");
+
+    // tools/call for the allowlisted tool -> 200
+    let body = mcp_body(&fx, "server-a", "issues", rpc_call("issues"), "sess-list-tn");
+    let (status, resp) = post(&client, bed.proxy_addr, "/mcp", body).await;
+    assert_eq!(status, 200, "allowlisted tool call should pass: {resp}");
+
+    // tools/call for a non-allowlisted tool -> 403
+    let body = mcp_body(&fx, "server-a", "delete_repo", rpc_call("delete_repo"), "sess-list-tn");
+    let (status, _) = post(&client, bed.proxy_addr, "/mcp", body).await;
+    assert_eq!(status, 403);
+    let _ = std::fs::remove_dir_all(&bed.spool_dir);
+}
+
+// ---------- net/post happy path ----------
+
+/// (method, path, headers, body) of one captured upstream request
+type CapturedRequest = (String, String, Vec<(String, String)>, Vec<u8>);
+
+#[derive(Clone, Default)]
+struct Capture {
+    requests: Arc<std::sync::Mutex<Vec<CapturedRequest>>>,
+}
+
+/// spawn a mock HTTP server that records requests and answers by path:
+/// `/binary` invalid utf8, `/big` 4 KiB of 'A', anything else small utf8 json
+async fn spawn_capture_server() -> (SocketAddr, Capture) {
+    use axum::extract::State as AxumState;
+    use axum::routing::any;
+
+    async fn handler(AxumState(cap): AxumState<Capture>, req: axum::extract::Request) -> Vec<u8> {
+        let method = req.method().to_string();
+        let path = req.uri().path().to_string();
+        let headers: Vec<(String, String)> = req
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+            .collect();
+        let body = axum::body::to_bytes(req.into_body(), 1 << 20)
+            .await
+            .map(|b| b.to_vec())
+            .unwrap_or_default();
+        cap.requests.lock().unwrap().push((method, path.clone(), headers, body));
+        match path.as_str() {
+            "/binary" => vec![0xff, 0x00, 0xfe, 0x01],
+            "/big" => vec![b'A'; 4096],
+            _ => b"{\"ok\":true}".to_vec(),
+        }
+    }
+
+    let cap = Capture::default();
+    let app = axum::Router::new().route("/{*path}", any(handler)).route("/", any(handler)).with_state(cap.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (addr, cap)
+}
+
+#[tokio::test]
+async fn net_post_happy_path_forwards_and_decodes() {
+    let (upstream, capture) = spawn_capture_server().await;
+    let port = upstream.port();
+
+    // capability pins exact host+port; max_resp_kb 1 -> 1024-byte streaming ceiling
+    let with = format!("net://http/127.0.0.1:{port}/");
+    let fx = build_fixture(
+        vec![cap(&with, "net/*")],
+        vec![cap_nb(&with, "net/post", json!({"max_resp_kb": 1}))],
+        100,
+    );
+    let bed = start_bed_cfg(&fx.root_did, generate_signing_key(), true).await; // loopback upstream, test-only
+    let client = reqwest::Client::new();
+
+    // 1. utf8 POST: method, body and allowlisted headers forwarded; hostile headers stripped
+    let params = json!({
+        "path": "submit",
+        "headers": {
+            "content-type": "application/json",
+            "x-custom-trace": "trace-123",
+            "host": "evil.example.com",
+            "connection": "x-strip-marker",
+            "proxy-authorization": "Basic c2VjcmV0",
+        },
+        "body": "{\"x\":1}",
+    });
+    let body = invoke_body(&fx, &with, "net/post", params, "sess-net-happy");
+    let (status, resp) = post(&client, bed.proxy_addr, "/invoke", body).await;
+    assert_eq!(status, 200, "net/post failed: {resp}");
+    assert_eq!(resp["output"]["status"], 200);
+    assert_eq!(resp["output"]["body"], "{\"ok\":true}");
+    assert!(resp["output"].get("body_b64").is_none(), "utf8 response must decode as body");
+    assert_eq!(resp["output"]["truncated"], false);
+
+    {
+        let reqs = capture.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        let (method, path, headers, body) = &reqs[0];
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/submit");
+        assert_eq!(body, b"{\"x\":1}");
+        let find = |name: &str| headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+        assert_eq!(find("x-custom-trace").as_deref(), Some("trace-123"));
+        assert!(find("content-type").unwrap().contains("application/json"));
+        // hop-by-hop / disallowed headers never reach the upstream
+        assert!(!find("host").unwrap().contains("evil.example.com"), "host override must be stripped");
+        assert!(find("proxy-authorization").is_none(), "proxy-authorization must be stripped");
+        assert!(
+            !headers.iter().any(|(_, v)| v.contains("x-strip-marker")),
+            "connection override must be stripped"
+        );
+    }
+
+    // 2. binary response -> body_b64, no utf8 body
+    let body = invoke_body(&fx, &with, "net/post", json!({"path": "binary", "body": "x"}), "sess-net-happy");
+    let (status, resp) = post(&client, bed.proxy_addr, "/invoke", body).await;
+    assert_eq!(status, 200, "binary post failed: {resp}");
+    assert_eq!(resp["output"]["body"], Value::Null);
+    let b64 = resp["output"]["body_b64"].as_str().expect("binary response must be body_b64");
+    use base64::Engine;
+    let raw = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+    assert_eq!(raw, vec![0xff, 0x00, 0xfe, 0x01]);
+
+    // 3. oversized response -> truncated at max_resp_kb * 1024
+    let body = invoke_body(&fx, &with, "net/post", json!({"path": "big", "body": "x"}), "sess-net-happy");
+    let (status, resp) = post(&client, bed.proxy_addr, "/invoke", body).await;
+    assert_eq!(status, 200, "oversized post failed: {resp}");
+    assert_eq!(resp["output"]["truncated"], true);
+    assert_eq!(resp["output"]["body_len"], 1024);
+    assert_eq!(resp["output"]["body"].as_str().unwrap().len(), 1024);
+
     let _ = std::fs::remove_dir_all(&bed.spool_dir);
 }

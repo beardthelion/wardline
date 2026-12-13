@@ -83,9 +83,13 @@ fn str_list(nb_value: Option<&Value>) -> Vec<String> {
 }
 
 /// Enforce the runtime caveats of a matched capability against concrete invocation params.
-/// Must be called before any tool execution inside `/invoke`.
+/// Must be called before any tool execution inside `/invoke`. `can` is the ability actually
+/// being exercised (not the granted pattern): `tool_names` gates tool *calls*, so it is
+/// enforced for `mcp/call` (and `mcp/*` invocations) but skipped for `mcp/list`, where no
+/// tool is being invoked and `params.name` is meaningless.
 pub fn enforce_runtime_caveats(
     cap: &Capability,
+    can: &str,
     params: &Value,
 ) -> Result<RuntimeLimits, CaveatError> {
     let nb = &cap.nb;
@@ -134,7 +138,7 @@ pub fn enforce_runtime_caveats(
         }
     }
 
-    if cap.with.starts_with("mcp://") {
+    if cap.with.starts_with("mcp://") && can != "mcp/list" {
         let tool_names = str_list(nb.get("tool_names"));
         if !tool_names.is_empty() {
             let tool = params
@@ -206,24 +210,24 @@ mod tests {
     #[test]
     fn fs_allow_ext() {
         let cap = cap_with_nb("fs://workspace/r/", json!({"allow_ext": ["rs", "toml"]}));
-        assert!(enforce_runtime_caveats(&cap, &json!({"path": "src/main.rs"})).is_ok());
-        assert!(enforce_runtime_caveats(&cap, &json!({"path": "src/evil.sh"})).is_err());
-        assert!(enforce_runtime_caveats(&cap, &json!({"path": "noext"})).is_err());
+        assert!(enforce_runtime_caveats(&cap, "fs/write", &json!({"path": "src/main.rs"})).is_ok());
+        assert!(enforce_runtime_caveats(&cap, "fs/write", &json!({"path": "src/evil.sh"})).is_err());
+        assert!(enforce_runtime_caveats(&cap, "fs/write", &json!({"path": "noext"})).is_err());
     }
 
     #[test]
     fn fs_deny_glob() {
         let cap = cap_with_nb("fs://workspace/r/", json!({"deny_glob": ["**/.env*", "**/secrets/**"]}));
-        assert!(enforce_runtime_caveats(&cap, &json!({"path": "src/main.rs"})).is_ok());
-        assert!(enforce_runtime_caveats(&cap, &json!({"path": "config/.env"})).is_err());
-        assert!(enforce_runtime_caveats(&cap, &json!({"path": "secrets/key.pem"})).is_err());
+        assert!(enforce_runtime_caveats(&cap, "fs/read", &json!({"path": "src/main.rs"})).is_ok());
+        assert!(enforce_runtime_caveats(&cap, "fs/read", &json!({"path": "config/.env"})).is_err());
+        assert!(enforce_runtime_caveats(&cap, "fs/read", &json!({"path": "secrets/key.pem"})).is_err());
     }
 
     #[test]
     fn fs_max_bytes() {
         let cap = cap_with_nb("fs://workspace/r/", json!({"max_bytes": 8}));
-        assert!(enforce_runtime_caveats(&cap, &json!({"path": "a.rs", "content": "short"})).is_ok());
-        assert!(enforce_runtime_caveats(&cap, &json!({"path": "a.rs", "content": "way too long content"})).is_err());
+        assert!(enforce_runtime_caveats(&cap, "fs/write", &json!({"path": "a.rs", "content": "short"})).is_ok());
+        assert!(enforce_runtime_caveats(&cap, "fs/write", &json!({"path": "a.rs", "content": "way too long content"})).is_err());
     }
 
     #[test]
@@ -232,24 +236,26 @@ mod tests {
             "git://github.com/o/r",
             json!({"branch_prefix": "agent-fix/", "no_force": true, "require_signed": true}),
         );
-        assert!(enforce_runtime_caveats(&cap, &json!({"branch": "agent-fix/x"})).is_ok());
-        assert!(enforce_runtime_caveats(&cap, &json!({"branch": "main"})).is_err());
-        assert!(enforce_runtime_caveats(&cap, &json!({"branch": "agent-fix/x", "force": true})).is_err());
-        assert!(enforce_runtime_caveats(&cap, &json!({"branch": "agent-fix/x", "signed": false})).is_err());
+        assert!(enforce_runtime_caveats(&cap, "git/push", &json!({"branch": "agent-fix/x"})).is_ok());
+        assert!(enforce_runtime_caveats(&cap, "git/push", &json!({"branch": "main"})).is_err());
+        assert!(enforce_runtime_caveats(&cap, "git/push", &json!({"branch": "agent-fix/x", "force": true})).is_err());
+        assert!(enforce_runtime_caveats(&cap, "git/push", &json!({"branch": "agent-fix/x", "signed": false})).is_err());
     }
 
     #[test]
     fn mcp_tool_names() {
         let cap = cap_with_nb("mcp://github/", json!({"tool_names": ["list_issues", "get_issue"]}));
-        assert!(enforce_runtime_caveats(&cap, &json!({"name": "list_issues"})).is_ok());
-        assert!(enforce_runtime_caveats(&cap, &json!({"name": "delete_repo"})).is_err());
-        assert!(enforce_runtime_caveats(&cap, &json!({})).is_err());
+        assert!(enforce_runtime_caveats(&cap, "mcp/call", &json!({"name": "list_issues"})).is_ok());
+        assert!(enforce_runtime_caveats(&cap, "mcp/call", &json!({"name": "delete_repo"})).is_err());
+        assert!(enforce_runtime_caveats(&cap, "mcp/call", &json!({})).is_err());
+        // mcp/list never carries a tool name: the caveat does not apply to listing
+        assert!(enforce_runtime_caveats(&cap, "mcp/list", &json!({})).is_ok());
     }
 
     #[test]
     fn net_limits_extracted() {
         let cap = cap_with_nb("net://http/example.com/", json!({"max_resp_kb": 64}));
-        let limits = enforce_runtime_caveats(&cap, &json!({})).unwrap();
+        let limits = enforce_runtime_caveats(&cap, "mcp/call", &json!({})).unwrap();
         assert_eq!(limits.max_resp_kb, Some(64));
     }
 }

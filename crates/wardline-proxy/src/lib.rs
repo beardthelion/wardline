@@ -44,6 +44,9 @@ pub struct AppState {
     pub mcp_servers: std::collections::HashMap<String, String>,
     /// allow private/loopback MCP upstreams (dev/test; keep false in production)
     pub mcp_allow_private: bool,
+    /// test-only escape hatch: allow net:// egress to private/loopback targets.
+    /// never exposed through configuration; production egress always requires public IPs.
+    pub net_allow_private: bool,
 }
 
 impl AppState {
@@ -58,6 +61,7 @@ impl AppState {
             max_resp_kb: 256,
             mcp_servers: std::collections::HashMap::new(),
             mcp_allow_private: false,
+            net_allow_private: false,
         }
     }
 
@@ -263,7 +267,7 @@ fn verify_delegation(
     // 3. runtime caveat enforcement against the concrete params before any execution
     let granting = find_granting_capability(ucan_token, resource, can)
         .ok_or_else(|| err_response(StatusCode::FORBIDDEN, "capability not granted"))?;
-    let limits = caveats::enforce_runtime_caveats(granting, caveat_params)
+    let limits = caveats::enforce_runtime_caveats(granting, can, caveat_params)
         .map_err(|e| err_response(StatusCode::FORBIDDEN, e))?;
     Ok(limits)
 }
@@ -451,7 +455,9 @@ async fn execute_net(
         method,
         &headers,
         body,
-        true, // egress targets are attacker-influenced: private IPs always blocked
+        // egress targets are attacker-influenced: private IPs blocked unless the
+        // test-only escape hatch is enabled on this state
+        !state.net_allow_private,
     )
     .await
     .map_err(|e| {
