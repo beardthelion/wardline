@@ -1564,6 +1564,7 @@ dependencies = [
 name = "wardline-cli"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "base64 0.22.1",
  "clap",
  "ed25519-dalek",
@@ -1576,6 +1577,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "wardline-core",
+ "wardline-proxy",
  "wardline-spool",
 ]
 

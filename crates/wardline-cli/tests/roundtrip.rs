@@ -119,3 +119,206 @@ async fn verify_car_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------- mcp-call / mcp-stdio against a live proxy ----------
+
+use std::io::Write as _;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+/// run the wardline binary without blocking the tokio runtime thread: the test proxy
+/// server shares this runtime, so a synchronous wait would deadlock it
+async fn wardline_async(args: Vec<String>) -> std::process::Output {
+    tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_wardline")).args(&args).output().expect("failed to run wardline binary")
+    })
+    .await
+    .unwrap()
+}
+
+struct McpFixture {
+    proxy_addr: SocketAddr,
+    dir: std::path::PathBuf,
+    worker_key_path: std::path::PathBuf,
+    ucan_path: std::path::PathBuf,
+}
+
+async fn spawn_mock_upstream(response: serde_json::Value) -> SocketAddr {
+    use axum::extract::State as AxumState;
+    use axum::routing::post;
+    use axum::Json;
+    async fn handler(AxumState(resp): AxumState<serde_json::Value>, Json(_body): Json<serde_json::Value>) -> Json<serde_json::Value> {
+        Json(resp)
+    }
+    let app = axum::Router::new().route("/mcp", post(handler)).with_state(response);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+/// keygen root + worker via the CLI, mint a root-issued mcp token, and spawn an in-process
+/// proxy pinned to a mock upstream. tool_names narrows the grant to the "issues" tool.
+async fn mcp_fixture() -> McpFixture {
+    let dir = std::env::temp_dir().join(format!("wardline-cli-mcp-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let root_key_path = dir.join("root.json");
+    let worker_key_path = dir.join("worker.json");
+    let ucan_path = dir.join("ucan.json");
+
+    let out = wardline(&["keygen", "--out", root_key_path.to_str().unwrap()]);
+    assert!(out.status.success());
+    let out = wardline(&["keygen", "--out", worker_key_path.to_str().unwrap()]);
+    assert!(out.status.success());
+
+    let root_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&root_key_path).unwrap()).unwrap();
+    let worker_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&worker_key_path).unwrap()).unwrap();
+    let root_did = root_json["did"].as_str().unwrap().to_string();
+    let worker_did = worker_json["did"].as_str().unwrap().to_string();
+
+    // mint via the CLI: root delegates the whole server to the worker, narrowed by tool_names
+    let out = wardline(&[
+        "mint",
+        "--iss-key", root_key_path.to_str().unwrap(),
+        "--aud", &worker_did,
+        "--with", "mcp://server-a/",
+        "--can", "mcp/*",
+        "--nb", "{\"tool_names\":[\"issues\"]}",
+        "--ttl", "300",
+    ]);
+    assert!(out.status.success(), "mint failed: {}", String::from_utf8_lossy(&out.stderr));
+    std::fs::write(&ucan_path, &out.stdout).unwrap();
+
+    // mock upstream + in-process proxy
+    let upstream = spawn_mock_upstream(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "upstream-ok"}]}
+    }))
+    .await;
+    let mut servers = std::collections::HashMap::new();
+    servers.insert("server-a".to_string(), format!("http://{upstream}/mcp"));
+    let state = Arc::new(
+        wardline_proxy::AppState::new(vec![root_did], generate_signing_key(), None)
+            .with_mcp_servers(servers, true),
+    );
+    state.store.note_sync(wardline_proxy::now_secs());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    {
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            axum::serve(listener, wardline_proxy::router(state)).await.unwrap();
+        });
+    }
+
+    McpFixture { proxy_addr, dir, worker_key_path, ucan_path }
+}
+
+impl Drop for McpFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[tokio::test]
+async fn mcp_call_roundtrip() {
+    let fx = mcp_fixture().await;
+    let proxy = format!("http://{}", fx.proxy_addr);
+
+    // tools/call for the allowlisted tool succeeds end to end
+    let out = wardline_async(vec![
+        "mcp-call".into(),
+        "--proxy".into(), proxy.clone(),
+        "--worker-key".into(), fx.worker_key_path.to_str().unwrap().to_string(),
+        "--ucan".into(), fx.ucan_path.to_str().unwrap().to_string(),
+        "--server".into(), "server-a".into(),
+        "--method".into(), "tools/call".into(),
+        "--tool".into(), "issues".into(),
+        "--args".into(), "{\"q\":\"x\"}".into(),
+    ]).await;
+    assert!(out.status.success(), "mcp-call failed: {}", String::from_utf8_lossy(&out.stderr));
+    let resp: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(resp["result"]["content"][0]["text"], "upstream-ok");
+
+    // tools/list passes despite tool_names (listing is not a call)
+    let out = wardline_async(vec![
+        "mcp-call".into(),
+        "--proxy".into(), proxy.clone(),
+        "--worker-key".into(), fx.worker_key_path.to_str().unwrap().to_string(),
+        "--ucan".into(), fx.ucan_path.to_str().unwrap().to_string(),
+        "--server".into(), "server-a".into(),
+        "--method".into(), "tools/list".into(),
+    ]).await;
+    assert!(out.status.success(), "tools/list failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    // a non-allowlisted tool is rejected by the proxy and the CLI exits nonzero
+    let out = wardline_async(vec![
+        "mcp-call".into(),
+        "--proxy".into(), proxy.clone(),
+        "--worker-key".into(), fx.worker_key_path.to_str().unwrap().to_string(),
+        "--ucan".into(), fx.ucan_path.to_str().unwrap().to_string(),
+        "--server".into(), "server-a".into(),
+        "--method".into(), "tools/call".into(),
+        "--tool".into(), "delete_repo".into(),
+    ]).await;
+    assert!(!out.status.success(), "delete_repo must be rejected");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("403"));
+}
+
+#[tokio::test]
+async fn mcp_stdio_pipe_roundtrip() {
+    let fx = mcp_fixture().await;
+    let proxy = format!("http://{}", fx.proxy_addr);
+
+    let worker_key = fx.worker_key_path.to_str().unwrap().to_string();
+    let ucan = fx.ucan_path.to_str().unwrap().to_string();
+    let out = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_wardline"))
+            .args([
+                "mcp-stdio",
+                "--proxy", &proxy,
+                "--worker-key", &worker_key,
+                "--ucan", &ucan,
+                "--server", "server-a",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"issues\",\"arguments\":{}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_repo\",\"arguments\":{}}}\n",
+        );
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "mcp-stdio exited badly: {}", String::from_utf8_lossy(&out.stderr));
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3, "expected 3 responses: {stdout}");
+
+    // tools/list forwarded, id rebound to the client's id
+    assert_eq!(lines[0]["id"], 10);
+    assert!(lines[0].get("error").is_none(), "tools/list errored: {}", lines[0]);
+
+    // allowlisted call forwarded
+    assert_eq!(lines[1]["id"], 11);
+    assert!(lines[1].get("error").is_none(), "issues call errored: {}", lines[1]);
+
+    // rejected call comes back as a jsonrpc -32000 error, not a bridge crash
+    assert_eq!(lines[2]["id"], 12);
+    assert_eq!(lines[2]["error"]["code"], -32000);
+}

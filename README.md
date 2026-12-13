@@ -14,6 +14,9 @@ wardline answers three questions about every tool call an agent makes:
 3. **Can you prove it happened?** — hash-linked execution receipts spooled into IPLD CARv1
    archives and packaged as signed Arweave ANS-104 data items (`wardline-spool`).
 
+See [THREAT_MODEL.md](THREAT_MODEL.md) for what this defends against, the trust assumptions,
+and where the enforcement boundaries end.
+
 ## Architecture
 
 ```
@@ -160,6 +163,27 @@ wardline verify-car spool/<session>.car --ans104 spool/<session>.ans104 --proxy-
 ```
 
 `--iss-key` accepts a raw 64-char hex seed, a file containing raw hex, or a `keygen --out` json file.
+
+### MCP quickstart
+
+With a proxy running (`WARDLINE_MCP_SERVERS=server-a=https://mcp.example.com/rpc`) and a token
+minted for the worker:
+
+```sh
+# mint a server-wide grant narrowed to one tool
+wardline mint   --iss-key operator.key.json   --aud did:key:z6MkWorker...   --with mcp://server-a/   --can 'mcp/*'   --nb '{"tool_names":["issues"]}'   --ttl 3600 > ucan.json
+
+# one-shot call: pop signing, chain assembly and posting are handled for you
+wardline mcp-call   --proxy http://127.0.0.1:8080   --worker-key worker.key.json   --ucan ucan.json   --server server-a   --method tools/call   --tool issues   --args '{"state":"open"}'
+
+# or bridge a local stdio MCP client through the gateway:
+# newline-delimited json-rpc on stdin, signed and forwarded, responses on stdout
+wardline mcp-stdio   --proxy http://127.0.0.1:8080   --worker-key worker.key.json   --ucan ucan.json   --server server-a
+```
+
+`--ucan` and `--prf` accept inline JSON or a file path. `mcp-stdio` answers proxy rejections
+with JSON-RPC `-32000` errors bound to the request id, so clients see ordinary tool errors
+instead of a dead bridge.
 
 ## Hardening notes
 
