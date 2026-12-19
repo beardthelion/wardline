@@ -1,6 +1,6 @@
 [package]
 name = "wardline-cli"
-description = "wardline command line interface: keygen, mint, revoke, bump-epoch, verify-car"
+description = "wardline MCP security gateway CLI: init, up, doctor, audit export, and capability tooling"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,6 +12,9 @@ path = "src/main.rs"
 [dependencies]
 wardline-core = { path = "../wardline-core" }
 wardline-spool = { path = "../wardline-spool" }
+wardline-proxy = { path = "../wardline-proxy" }
+axum = "0.8"
+toml = "0.8"
 clap = { version = "4", features = ["derive"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -25,5 +28,3 @@ rand.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 
 [dev-dependencies]
-wardline-proxy = { path = "../wardline-proxy" }
-axum = "0.8"

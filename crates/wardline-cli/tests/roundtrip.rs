@@ -77,7 +77,7 @@ async fn verify_car_roundtrip() {
             output_sha256: "11".into(),
             ts: 1000 + seq,
             signer_did: proxy_did.clone(),
-            sig: String::new(),
+            ..Default::default()
         };
         let sig = proxy_key.sign(&r.canonical_bytes());
         r.sig = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig.to_bytes());

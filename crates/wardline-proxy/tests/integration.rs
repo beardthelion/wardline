@@ -1060,3 +1060,39 @@ async fn net_post_happy_path_forwards_and_decodes() {
 
     let _ = std::fs::remove_dir_all(&bed.spool_dir);
 }
+
+#[tokio::test]
+async fn denials_are_recorded_as_signed_receipts() {
+    let operator_key = generate_signing_key();
+    let operator_did = did_for_signing_key(&operator_key);
+    let fx = build_fixture(
+        vec![cap("fs://workspace/repo/", "fs/*")],
+        vec![cap("fs://workspace/repo/src/", "fs/read")],
+        100,
+    );
+    let bed = start_bed(&fx.root_did, operator_key).await;
+    let client = reqwest::Client::new();
+
+    // allowed read, then an escalation attempt (write) in the same session
+    let body = invoke_body(&fx, "fs://workspace/repo/src/lib.rs", "fs/read", json!({"path": "src/lib.rs"}), "sess-deny");
+    let (status, _) = post(&client, bed.proxy_addr, "/invoke", body).await;
+    assert_eq!(status, 200);
+    let body = invoke_body(&fx, "fs://workspace/repo/src/lib.rs", "fs/write", json!({"path": "src/lib.rs"}), "sess-deny");
+    let (status, _) = post(&client, bed.proxy_addr, "/invoke", body).await;
+    assert_eq!(status, 403);
+
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let car_bytes = std::fs::read(bed.spool_dir.join("sess-deny.car")).unwrap();
+    let parsed = wardline_spool::car::read_car(&car_bytes).unwrap();
+    assert_eq!(parsed.blocks.len(), 2, "both the allow and the deny are archived");
+    let allow: wardline_spool::ToolReceipt = serde_json::from_slice(&parsed.blocks[0].block).unwrap();
+    let deny: wardline_spool::ToolReceipt = serde_json::from_slice(&parsed.blocks[1].block).unwrap();
+    assert_eq!(allow.decision, "allow");
+    assert_eq!(deny.decision, "deny");
+    assert!(deny.reason.starts_with("403"), "reason: {}", deny.reason);
+    assert_eq!(deny.capability["can"], "fs/write");
+    assert_eq!(deny.prev_cid, allow.cid_string());
+    assert_eq!(deny.signer_did, operator_did);
+    deny.verify_signature().unwrap();
+    let _ = std::fs::remove_dir_all(&bed.spool_dir);
+}

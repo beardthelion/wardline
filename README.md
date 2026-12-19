@@ -2,52 +2,202 @@
 
 # wardline
 
-Cryptographic capability delegation, synchronous boundary enforcement, and immutable provenance
-anchoring for autonomous AI agents.
+**A drop-in security gateway for MCP servers: SSRF protection, UCAN capability scoping and
+tamper-evident audit logs, wrapped around the servers you already use in under a minute.**
 
-wardline answers three questions about every tool call an agent makes:
+`wardline init` finds your Claude Code, Claude Desktop, Cursor or `mcp.json` config. It wraps each
+stdio MCP server so every tool call goes through a local gateway. The gateway checks the call
+against a signed, least-privilege delegation, blocks attempts to reach internal and cloud-metadata
+addresses, and writes a signed, hash-linked receipt of each allow **and** deny that you can export
+for a security review.
 
-1. **Was it allowed?** — DID/UCAN delegation chains with monotonic attenuation, signed CRL
-   revocation, and epoch watermarks (`wardline-core`).
-2. **Was it enforced?** — a synchronous HTTP/MCP proxy that verifies proof-of-possession, walks
-   the chain, and pins egress traffic through an SSRF guard (`wardline-proxy`).
-3. **Can you prove it happened?** — hash-linked execution receipts spooled into IPLD CARv1
-   archives and packaged as signed Arweave ANS-104 data items (`wardline-spool`).
+## 60-second quickstart
 
-See [THREAT_MODEL.md](THREAT_MODEL.md) for what this defends against, the trust assumptions,
-and where the enforcement boundaries end.
+```sh
+# 1. install (one binary: `wardline`)
+cargo install --git https://github.com/beardthelion/wardline wardline-cli --locked
 
-## Architecture
+# 2. wrap your MCP servers (auto-detects configs; backs each one up to *.bak first)
+wardline init --dry-run          # optional: show the exact diff, write nothing
+wardline init --non-interactive
+
+# 3. run the gateway, then check it
+wardline up &
+wardline doctor
+
+# 4. restart your MCP client. Tool calls now go through wardline.
+wardline audit export --format csv
+```
+
+For agents and CI, add `--json` to any command for machine-readable stdout. See [`llms.txt`](llms.txt)
+for the full schema reference.
+
+### Try it without touching your real config
+
+The built-in `demo-server` is a harmless MCP server with `echo`, `fetch` (no network access) and a
+pretend-destructive `delete_repo` tool:
+
+```sh
+mkdir wardline-demo && cd wardline-demo
+echo '{"mcpServers":{"demo":{"command":"wardline","args":["demo-server"]}}}' > mcp.json
+
+wardline init --non-interactive --config mcp.json --home ./wl --allow-tools demo=echo,fetch
+wardline up --home ./wl &
+
+wardline mcp-call --home ./wl --server demo --method tools/call --tool echo --args '{"text":"hi"}'          # allowed
+wardline mcp-call --home ./wl --server demo --method tools/call --tool delete_repo --args '{"repo":"prod"}' # 403: not granted
+wardline mcp-call --home ./wl --server demo --method tools/call --tool fetch \
+  --args '{"url":"http://169.254.169.254/latest/meta-data/"}'                                                # 403: SSRF blocked
+
+wardline audit export --home ./wl --format csv   # one allow, two denies, all signature-verified
+```
+
+`mcp.json` now points `demo` at `wardline mcp-stdio --home ./wl --server demo`. Run that command and
+send newline-delimited JSON-RPC to drive it exactly as an MCP client would.
+
+## What wardline blocks
+
+| Threat | What happens |
+| --- | --- |
+| Agent calls a tool it was never granted (prompt injection, confused deputy) | `tools/call` rejected unless the tool is in the server's allowlist; `tools/list` only shows callable tools |
+| Tool arguments aim at `169.254.169.254`, `localhost`, RFC1918, CGNAT, link-local, or obfuscated forms (`http://2852039166/`) | call rejected before it reaches the MCP server |
+| `net://` egress to internal hosts, DNS rebinding, redirect tricks, `user@host` smuggling | strict URI parser, DNS resolved once and the socket pinned, redirects off, response size capped |
+| Agent widens its own permissions when delegating to a sub-agent | UCAN attenuation is monotonic: the chain is invalid before anything runs |
+| Stolen token replayed elsewhere | per-call proof-of-possession by the agent key; `aud` binding; 30s freshness |
+| Revoked or stale credentials | signed revocations and epoch bumps persist across restarts; long-lived tokens fail closed when a remote CRL feed goes stale |
+| Logs edited after the fact | every allow/deny is signed by the gateway, hash-chained, and content-addressed; `audit export` re-verifies every row |
+| MCP server tries to use resources, prompts or sampling on the client | only `initialize`, `ping`, `tools/list` and `tools/call` pass through |
+
+Trust assumptions and limits are in [THREAT_MODEL.md](THREAT_MODEL.md). One to know up front: wardline
+controls what reaches the MCP server. It does not sandbox what the server process itself can do.
+
+## How it works
 
 ```
-                        delegation chain (attenuating)
+ MCP client (Claude Code / Desktop / Cursor)
+      │  stdio JSON-RPC (rewritten config entry)
+      ▼
+ wardline mcp-stdio ── signs each call with the agent key (PoP) + attaches the agent UCAN
+      │  HTTP POST /mcp (loopback)
+      ▼
+ ┌──────────── wardline up ─────────────────────────────────────────────┐
+ │ wardline-proxy                                                       │
+ │   1. PoP + aud binding        4. tool_names allowlist                │
+ │   2. UCAN chain to root DID   5. tool-argument SSRF guard            │
+ │   3. CRL / epoch / watchdog   6. forward → spawned MCP server ───────┼──► real server (stdio)
+ │   signed receipt (allow | deny) ──► wardline-spool ──► <home>/spool/<session>.car
+ └──────────────────────────────────────────────────────────────────────┘
+```
+
+`init` creates three Ed25519 identities in `~/.wardline/keys`. The **root** key signs delegations,
+revocations and epoch bumps. The **agent** subkey signs each call. The **proxy** key signs receipts.
+`init` then mints a root→agent UCAN whose capabilities come from `wardline.toml`. The real server
+commands (and their env) move from the client config into `wardline.toml`, so the client can only
+reach them through the gateway.
+
+## CLI reference
+
+Global flag: `--json`. Every command then prints one JSON document on stdout. Errors look like
+`{"ok":false,"error":...}`; exit code 1 means the command failed, 2 means bad arguments.
+
+| Command | What it does |
+| --- | --- |
+| `wardline init [--config P]... [--home D] [--server N]... [--allow-tools S=T,T]... [--non-interactive] [--dry-run] [--listen A] [--spool-listen A] [--ttl S]` | Detect configs, create keys + policy, mint the agent UCAN, wrap stdio servers. Idempotent. Without `--non-interactive` on a TTY it shows the plan and asks first. |
+| `wardline up [--home D]` | Run proxy + spooler. Re-mints the agent UCAN when policy, expiry or epoch require it; persists revocations to `crl.json`. |
+| `wardline doctor [--home D]` | Check config, key file modes, UCAN chain/expiry/epoch, policy sync, proxy health, SSRF guard, CRL watchdog, spool and server commands. Exits 1 on any failure. |
+| `wardline audit export [--format json\|jsonl\|csv] [--since T] [--session S] [--decision allow\|deny] [--output F] [--spool-dir D]` | Verified provenance report. `--since` takes unix seconds, `YYYY-MM-DD` or RFC 3339. Exits 1 if any record fails verification. |
+| `wardline mcp-stdio --home D --server ID` | Stdio bridge used by rewritten client entries. Handles the MCP lifecycle locally and refuses non-tool methods with `-32601`. |
+| `wardline mcp-call --home D --server ID --method tools/list\|tools/call [--tool T] [--args JSON]` | One-shot signed call. |
+| `wardline demo-server` | Built-in side-effect-free MCP server for demos and tests. |
+| `wardline keygen \| mint \| revoke \| bump-epoch \| verify-car` | Low-level tooling (see below). |
+
+`mcp-stdio` and `mcp-call` also accept explicit `--proxy --worker-key --ucan [--prf ...]` instead of `--home`.
+
+### Detected config locations
+
+| Client | Path | Scopes wrapped |
+| --- | --- | --- |
+| Claude Code | `~/.claude.json` | top-level `mcpServers` and `projects["<cwd>"].mcpServers` |
+| Claude Code (project) | `./.mcp.json` | `mcpServers` (commands run from the project dir) |
+| Claude Desktop | macOS `~/Library/Application Support/Claude/claude_desktop_config.json`, Linux `~/.config/Claude/…`, Windows `%APPDATA%\Claude\…` | `mcpServers` |
+| Cursor | `~/.cursor/mcp.json`, `./.cursor/mcp.json` | `mcpServers` |
+| Generic | `./mcp.json`, or anything passed with `--config` | `mcpServers` |
+
+Only stdio entries (`command` + `args`) are wrapped. Remote `url`/`http`/`sse` entries are left
+untouched and reported as `skipped`. `${VAR}` and `${VAR:-default}` in commands, args and env are
+expanded when the gateway spawns the server.
+
+### `wardline.toml`
+
+`init` writes a commented file. The main knobs:
+
+```toml
+[proxy]
+listen = "127.0.0.1:8787"          # loopback only
+max_resp_kb = 256
+
+[egress]
+inspect_tool_args = true           # SSRF scan of MCP tool arguments; net:// egress is ALWAYS guarded
+
+[control_plane]                    # local-only by default: hosted control planes plug in here
+crl_sync_url = ""                  # signed CRL feed: {"revocations":[...],"epochs":[...]}
+policy_url = ""                    # reserved for remote policy distribution
+api_key_env = "WARDLINE_CONTROL_PLANE_TOKEN"
+sync_interval_secs = 30
+
+[[policy.capabilities]]            # default: read-only workspace, secrets denied
+with = "fs://workspace/<repo>/"
+can = "fs/read"
+nb = { deny_glob = ["**/.env*", "**/secrets/**", "**/*.pem", "**/*.key", "**/id_rsa*", "**/.ssh/**", "**/.aws/**"], max_bytes = 1048576 }
+
+[servers.github]                   # imported from your client config by init
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+env = { GITHUB_TOKEN = "..." }     # moved here from the client config (file is 0600)
+tools = ["search_issues", "get_issue"]   # ["*"] = every tool
+```
+
+When `crl_sync_url` is set, `up` polls the feed and applies only root-signed revocations and
+verified epoch updates. The sync watermark advances only after a successful fetch, so an
+unreachable control plane trips the fail-closed watchdog. Leave it empty to stay fully local.
+
+### Audit export
+
+`json` output follows schema `wardline.audit.v1`: `summary` holds `records`, `allow`, `deny`,
+`sessions`, `verified` and `tampered`. Each record carries `time`, `agent_did`, `capability`
+(`with`/`can`), `resource`, `decision`, `reason`, `auth_ucan_cid`, input/output SHA-256,
+`receipt_cid`, `prev_cid`, `signer_did`, `car_file`, `car_sha256` and a per-row `verified` flag
+with `verify_errors`. Every row is re-verified on export: CID recomputation, `prev_cid` links,
+sequence continuity, Ed25519 signature, and signer equal to this gateway's proxy key.
+
+## Architecture (library crates)
+
+wardline is a Cargo workspace:
+
+- `wardline-core`: DID/UCAN delegation with monotonic attenuation, signed CRL revocation and epoch
+  watermarks, proof-of-possession, and the shared signed `ToolReceipt`.
+- `wardline-proxy`: the synchronous enforcement point (`/invoke`, `/mcp`, `/revoke`, `/epoch`,
+  `/health`), stdio and HTTP MCP upstreams, SSRF guard, CRL persistence and control-plane sync.
+- `wardline-spool`: hash-linked receipts spooled into IPLD CARv1 archives and packaged as signed
+  Arweave ANS-104 data items.
+- `wardline-cli`: the `wardline` binary.
+
+```
         root operator ──────────────► orchestrator ──────────────► worker agent
-        (pinned DID)                    (did:key)                    (did:key)
-                                                                             │
-                                             POST /invoke                    │
-                                             ucan + prf + pop ◄──────────────┘
-                                                   │
-                                           ┌───────▼────────┐
-                                           │ wardline-proxy │   synchronous boundary
-                                           │                │
-                                           │ 1. PoP verify  │
-                                           │ 2. chain+CRL   │
-                                           │ 3. SSRF guard ─┼──► egress (pinned IP, no redirects)
-                                           │ 4. sign receipt│
-                                           └───────┬────────┘
-                                                   │ NDJSON over TCP/UDS
-                                           ┌───────▼────────┐
-                                           │ wardline-spool │   asynchronous provenance
-                                           │                │
-                                           │  merkle chain  │
-                                           │  CARv1 writer  ├──► ./spool/<session>.car
-                                           │  ANS-104 sign  ├──► bundler (or dry-run file)
-                                           └────────────────┘
+        (pinned DID)     delegation chain (attenuating)              (did:key)
+                                                                         │
+                                       POST /invoke | /mcp               │
+                                       ucan + prf + pop ◄────────────────┘
+                                               │
+                                       ┌───────▼────────┐
+                                       │ wardline-proxy │──► egress (pinned IP, no redirects)
+                                       │                │──► MCP upstream (stdio / http)
+                                       └───────┬────────┘
+                                               │ signed receipts (NDJSON)
+                                       ┌───────▼────────┐
+                                       │ wardline-spool │──► <session>.car ──► ANS-104 bundler
+                                       └────────────────┘
 ```
-
-Each receipt references the CID of the previous receipt in its session (`prev_cid`), forming an
-immutable execution DAG. The session CAR is packaged into a signed ANS-104 data item tagged with
-`Protocol: Wardline-Provenance-v1`, the root CID, operator DID, and step count.
 
 ## Capability URIs
 
@@ -75,7 +225,11 @@ must be carried unchanged.
 - Fail-closed watchdog: delegations with a remaining TTL over 120s are rejected when the CRL sync
   watermark is stale.
 
-## Running
+## Low-level usage
+
+Everything above is built from these pieces, which can be run and scripted on their own.
+
+### Running the proxy and spool separately
 
 ```sh
 # terminal 1: provenance spooler
@@ -92,7 +246,7 @@ WARDLINE_SPOOL_ADDR=127.0.0.1:7745 \
 cargo run -p wardline-proxy
 ```
 
-### Environment variables
+#### Environment variables
 
 **wardline-proxy**
 
@@ -104,6 +258,9 @@ cargo run -p wardline-proxy
 | `WARDLINE_SPOOL_ADDR` | `127.0.0.1:7745` | spooler TCP address |
 | `WARDLINE_MCP_SERVERS` | — | comma-separated `server-id=upstream-url` pairs for `/mcp` forwarding |
 | `WARDLINE_MCP_ALLOW_PRIVATE` | unset | `1` allows private/loopback MCP upstreams (dev/test only) |
+| `WARDLINE_CRL_FILE` | — (memory only) | persist revocations + epoch watermarks to this JSON file and reload them at startup |
+| `WARDLINE_CRL_SYNC_URL` | — (local) | poll a signed CRL feed `{"revocations":[...],"epochs":[...]}`; the watchdog fails closed while it is unreachable |
+| `WARDLINE_CONTROL_PLANE_TOKEN` | — | bearer token sent to the CRL feed |
 
 **wardline-spool**
 
@@ -116,7 +273,7 @@ cargo run -p wardline-proxy
 | `WARDLINE_BUNDLER_URL` | — (dry-run) | bundler endpoint; unset writes `.ans104` files locally |
 | `WARDLINE_TRUSTED_PROXY_DIDS` | — (accept all valid) | comma-separated proxy DIDs whose receipt signatures are accepted |
 
-### Endpoints
+#### Proxy HTTP endpoints
 
 - `POST /invoke` — `{ ucan_token, prf_tokens, pop_signature, pop_timestamp, worker_did, capability: {with, can}, params, session_id? }`
   - `net/get` and `net/post` are executed through the SSRF guard: `params.path`, `params.port`,
@@ -126,13 +283,16 @@ cargo run -p wardline-proxy
 - `POST /mcp` — MCP JSON-RPC gateway: `{ auth: {ucan_token, prf_tokens, pop_signature, pop_timestamp, worker_did, session_id?}, server, rpc }`
   where `rpc` is a `tools/list` or `tools/call` request. PoP signs the canonical rpc bytes against
   `mcp://<server>/<tool>`; the chain, CRL/epoch watermarks and `tool_names` caveats are verified
-  before the request is forwarded to the operator-pinned upstream. Every `tools/call` emits a
-  signed hash-linked receipt.
+  before the request is forwarded to the operator-pinned upstream (HTTP, or a stdio server the
+  proxy spawns). `tools/call` arguments are scanned for non-public URLs, and `tools/list` results
+  are filtered to callable tools. Every `tools/call` and every denial emits a signed hash-linked
+  receipt with a `decision` (`allow`/`deny`) and `reason`.
 - `POST /revoke` — `{ revocation, target_token, prf_tokens }`
 - `POST /epoch` — `{ did, epoch, ts, sig }` (signed by the operator DID)
-- `GET /health` — CRL sync freshness, epoch watermarks, spooler connectivity
+- `GET /health` — CRL sync freshness and source, epoch watermarks, spooler connectivity, version,
+  `egress_block_private`, `mcp_arg_guard`, and configured MCP server ids
 
-## CLI: `wardline`
+### Low-level capability tooling
 
 ```sh
 # generate a keypair (prints did + hex seed, or writes json with --out)
@@ -164,27 +324,6 @@ wardline verify-car spool/<session>.car --ans104 spool/<session>.ans104 --proxy-
 
 `--iss-key` accepts a raw 64-char hex seed, a file containing raw hex, or a `keygen --out` json file.
 
-### MCP quickstart
-
-With a proxy running (`WARDLINE_MCP_SERVERS=server-a=https://mcp.example.com/rpc`) and a token
-minted for the worker:
-
-```sh
-# mint a server-wide grant narrowed to one tool
-wardline mint   --iss-key operator.key.json   --aud did:key:z6MkWorker...   --with mcp://server-a/   --can 'mcp/*'   --nb '{"tool_names":["issues"]}'   --ttl 3600 > ucan.json
-
-# one-shot call: pop signing, chain assembly and posting are handled for you
-wardline mcp-call   --proxy http://127.0.0.1:8080   --worker-key worker.key.json   --ucan ucan.json   --server server-a   --method tools/call   --tool issues   --args '{"state":"open"}'
-
-# or bridge a local stdio MCP client through the gateway:
-# newline-delimited json-rpc on stdin, signed and forwarded, responses on stdout
-wardline mcp-stdio   --proxy http://127.0.0.1:8080   --worker-key worker.key.json   --ucan ucan.json   --server server-a
-```
-
-`--ucan` and `--prf` accept inline JSON or a file path. `mcp-stdio` answers proxy rejections
-with JSON-RPC `-32000` errors bound to the request id, so clients see ordinary tool errors
-instead of a dead bridge.
-
 ## Hardening notes
 
 - UCAN signing and CID computation use recursive canonical JSON (keys sorted at every depth),
@@ -207,7 +346,7 @@ instead of a dead bridge.
 
 ```sh
 cargo test --workspace
-cargo clippy --workspace -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 Binary encodings (CIDv1/multihash/base32, CARv1 varint framing + dag-cbor header, ANS-104

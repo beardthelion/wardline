@@ -10,12 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ed25519_dalek::SigningKey;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-use wardline_core::cidutil::{cid_v1_bytes, sha256, CODEC_DAG_JSON};
 use wardline_core::keys::did_for_signing_key;
 
 use ans104::{DataItem, SIG_TYPE_ED25519};
@@ -35,38 +33,7 @@ pub enum SpoolError {
     Core(#[from] wardline_core::WardlineError),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ToolReceipt {
-    pub session_id: String,
-    pub seq: u64,
-    pub prev_cid: String,
-    pub actor_did: String,
-    pub auth_ucan_cid: String,
-    pub capability: serde_json::Value,
-    pub input_sha256: String,
-    pub output_sha256: String,
-    pub ts: u64,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub signer_did: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub sig: String,
-}
-
-impl ToolReceipt {
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        let mut r = self.clone();
-        r.sig = String::new();
-        serde_json::to_vec(&r).expect("receipt serialization is infallible")
-    }
-
-    pub fn cid_bytes(&self) -> Vec<u8> {
-        cid_v1_bytes(CODEC_DAG_JSON, &sha256(&self.canonical_bytes()))
-    }
-
-    pub fn cid_string(&self) -> String {
-        wardline_core::cidutil::cid_bytes_to_string(&self.cid_bytes())
-    }
-}
+pub use wardline_core::receipt::ToolReceipt;
 
 #[derive(Default)]
 struct SessionState {
@@ -87,16 +54,27 @@ pub struct Spooler {
 
 impl Spooler {
     pub fn new(spool_dir: &Path, signing_key: SigningKey, bundler_url: Option<String>) -> Arc<Self> {
+        let trusted = std::env::var("WARDLINE_TRUSTED_PROXY_DIDS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        Self::with_trusted(spool_dir, signing_key, bundler_url, trusted)
+    }
+
+    /// Construct with an explicit trusted-signer list (empty = accept any valid signature).
+    pub fn with_trusted(
+        spool_dir: &Path,
+        signing_key: SigningKey,
+        bundler_url: Option<String>,
+        trusted_proxy_dids: Vec<String>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             spool_dir: spool_dir.to_path_buf(),
             signing_key,
             bundler_url,
-            trusted_proxy_dids: std::env::var("WARDLINE_TRUSTED_PROXY_DIDS")
-                .unwrap_or_default()
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
+            trusted_proxy_dids,
             sessions: Mutex::new(HashMap::new()),
         })
     }
@@ -141,20 +119,14 @@ impl Spooler {
     /// must be one of them; otherwise the signature is verified against `signer_did` (falling
     /// back to `actor_did` for legacy receipts).
     fn verify_receipt_sig(&self, receipt: &ToolReceipt) -> Result<(), SpoolError> {
-        if receipt.sig.is_empty() {
-            return Err(SpoolError::BadReceipt("receipt is unsigned".into()));
-        }
-        let signer = if receipt.signer_did.is_empty() {
-            &receipt.actor_did
-        } else {
-            &receipt.signer_did
-        };
-        if !self.trusted_proxy_dids.is_empty() && !self.trusted_proxy_dids.contains(signer) {
+        let signer = receipt.signer();
+        if !self.trusted_proxy_dids.is_empty() && !self.trusted_proxy_dids.iter().any(|d| d == signer) {
             return Err(SpoolError::BadReceipt(format!(
                 "receipt signer {signer} is not a trusted proxy DID"
             )));
         }
-        wardline_core::chain::verify_did_signature(signer, &receipt.canonical_bytes(), &receipt.sig)
+        receipt
+            .verify_signature()
             .map_err(|e| SpoolError::BadReceipt(format!("receipt signature invalid: {e}")))?;
         Ok(())
     }
@@ -266,7 +238,7 @@ mod tests {
             output_sha256: "11".into(),
             ts: 1000 + seq,
             signer_did: wardline_core::keys::did_for_signing_key(key),
-            sig: String::new(),
+            ..Default::default()
         };
         let sig = key.sign(&r.canonical_bytes());
         r.sig = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig.to_bytes());

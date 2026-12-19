@@ -128,6 +128,15 @@ pub fn verify_epoch_update(
     Ok(())
 }
 
+/// Durable, serializable revocation state.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CrlSnapshot {
+    #[serde(default)]
+    pub revoked: Vec<String>,
+    #[serde(default)]
+    pub min_epochs: std::collections::BTreeMap<String, u64>,
+}
+
 struct StoreInner {
     revoked: HashSet<String>,
     min_epochs: HashMap<String, u64>,
@@ -193,6 +202,32 @@ impl RevocationStore {
 
     pub fn epoch_watermarks(&self) -> HashMap<String, u64> {
         self.inner.read().expect("store poisoned").min_epochs.clone()
+    }
+
+    /// Export the durable revocation state (revoked CIDs and epoch watermarks).
+    pub fn snapshot(&self) -> CrlSnapshot {
+        let inner = self.inner.read().expect("store poisoned");
+        let mut revoked: Vec<String> = inner.revoked.iter().cloned().collect();
+        revoked.sort();
+        CrlSnapshot {
+            revoked,
+            min_epochs: inner.min_epochs.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+        }
+    }
+
+    /// Merge a previously exported snapshot. Merging is monotonic: CIDs are only added and
+    /// watermarks only raised, so restoring stale state can never un-revoke anything.
+    pub fn restore(&self, snapshot: &CrlSnapshot) {
+        let mut inner = self.inner.write().expect("store poisoned");
+        for cid in &snapshot.revoked {
+            inner.revoked.insert(cid.clone());
+        }
+        for (did, epoch) in &snapshot.min_epochs {
+            let entry = inner.min_epochs.entry(did.clone()).or_insert(0);
+            if *epoch > *entry {
+                *entry = *epoch;
+            }
+        }
     }
 
     pub fn note_sync(&self, now: u64) {
@@ -426,5 +461,22 @@ mod tests {
         };
         evil.sign(&stray);
         assert!(verify_epoch_update(&evil, &[], now, 60).is_err());
+    }
+
+    #[test]
+    fn snapshot_restore_is_monotonic() {
+        let a = RevocationStore::default();
+        a.revoke("bafyone");
+        a.bump_epoch("did:key:z6Mkroot", 7).unwrap();
+        let snap = a.snapshot();
+        let json = serde_json::to_string(&snap).unwrap();
+        let back: CrlSnapshot = serde_json::from_str(&json).unwrap();
+
+        let b = RevocationStore::default();
+        b.bump_epoch("did:key:z6Mkroot", 9).unwrap();
+        b.restore(&back);
+        assert!(b.is_revoked("bafyone"));
+        // restoring an older watermark never lowers it
+        assert_eq!(b.min_epoch("did:key:z6Mkroot"), 9);
     }
 }

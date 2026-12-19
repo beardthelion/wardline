@@ -262,6 +262,100 @@ pub async fn fetch_url_pinned(
     })
 }
 
+/// URL schemes treated as egress-capable when they appear inside MCP tool arguments.
+const ARG_URL_SCHEMES: [&str; 6] = ["http://", "https://", "ws://", "wss://", "ftp://", "gopher://"];
+/// Upper bound on URLs inspected per tool call; more than this fails closed.
+pub const MAX_ARG_URLS: usize = 64;
+
+/// Collect every egress-capable URL embedded anywhere in a JSON value (keys excluded): whole
+/// strings, and URLs embedded in free text such as "please fetch http://...".
+pub fn extract_arg_urls(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(s) => {
+            let lower = s.to_ascii_lowercase();
+            for scheme in ARG_URL_SCHEMES {
+                let mut from = 0;
+                while let Some(pos) = lower[from..].find(scheme) {
+                    let start = from + pos;
+                    let end = s[start..]
+                        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`'))
+                        .map(|e| start + e)
+                        .unwrap_or(s.len());
+                    out.push(s[start..end].to_string());
+                    from = end.max(start + scheme.len());
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|v| extract_arg_urls(v, out)),
+        serde_json::Value::Object(map) => map.values().for_each(|v| extract_arg_urls(v, out)),
+        _ => {}
+    }
+}
+
+/// Check one URL found in tool arguments. IP-literal hosts (including WHATWG-normalized forms
+/// such as `http://2852039166/` and `http://0xa9fea9fe/`) are classified directly; hostnames are
+/// resolved and rejected if any address is non-public. Hosts that do not resolve are allowed:
+/// the upstream server shares this resolver and cannot reach them either.
+pub async fn check_arg_url(raw: &str) -> Result<(), SsrfError> {
+    let parsed = match url::Url::parse(raw) {
+        Ok(u) => u,
+        // not a parseable url: nothing an upstream could dial
+        Err(_) => return Ok(()),
+    };
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => {
+            let ip = IpAddr::V4(ip);
+            if !ip_is_public(&ip) {
+                return Err(SsrfError::BlockedIp(ip));
+            }
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            let ip = IpAddr::V6(ip);
+            if !ip_is_public(&ip) {
+                return Err(SsrfError::BlockedIp(ip));
+            }
+        }
+        Some(url::Host::Domain(host)) => {
+            let lookup = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                tokio::net::lookup_host(format!("{host}:{port}")),
+            )
+            .await;
+            if let Ok(Ok(addrs)) = lookup {
+                for addr in addrs {
+                    if !ip_is_public(&addr.ip()) {
+                        return Err(SsrfError::BlockedIp(addr.ip()));
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// Defense-in-depth egress guard for MCP tool calls: reject a call whose arguments reference a
+/// loopback, private, link-local (cloud metadata), CGNAT or otherwise non-public address.
+///
+/// This cannot pin the socket the upstream later opens (the upstream resolves again), so it is a
+/// pre-flight filter against prompt-injected SSRF, not a substitute for the `net://` egress
+/// proxy, which does pin.
+pub async fn scan_tool_args(args: &serde_json::Value) -> Result<(), SsrfError> {
+    let mut urls = Vec::new();
+    extract_arg_urls(args, &mut urls);
+    if urls.len() > MAX_ARG_URLS {
+        return Err(SsrfError::InvalidUrl(format!(
+            "tool arguments reference {} urls (limit {MAX_ARG_URLS})",
+            urls.len()
+        )));
+    }
+    for u in &urls {
+        check_arg_url(u).await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,5 +415,32 @@ mod tests {
         // literal loopback always blocked
         let err = resolve_public("127.0.0.1", 80).await;
         assert!(matches!(err, Err(SsrfError::BlockedIp(_))));
+    }
+
+    #[tokio::test]
+    async fn tool_arg_guard() {
+        use serde_json::json;
+        let blocked = [
+            json!({"url": "http://169.254.169.254/latest/meta-data/"}),
+            json!({"url": "http://2852039166/"}),
+            json!({"url": "http://0xa9fea9fe/"}),
+            json!({"url": "http://[::1]:8080/"}),
+            json!({"q": "please fetch HTTP://127.0.0.1:2375/containers/json now"}),
+            json!({"nested": {"list": ["ok", "gopher://10.0.0.5:6379/_FLUSHALL"]}}),
+            json!({"url": "http://localhost/admin"}),
+        ];
+        for args in blocked {
+            assert!(scan_tool_args(&args).await.is_err(), "should block {args}");
+        }
+        let allowed = [
+            json!({"url": "https://93.184.215.14/"}),
+            json!({"text": "no urls here", "n": 5}),
+            json!({"path": "/etc/hosts"}),
+        ];
+        for args in allowed {
+            assert!(scan_tool_args(&args).await.is_ok(), "should allow {args}");
+        }
+        let many: Vec<String> = (0..=MAX_ARG_URLS).map(|i| format!("https://93.184.215.14/{i}")).collect();
+        assert!(scan_tool_args(&json!({"urls": many})).await.is_err());
     }
 }

@@ -1,7 +1,9 @@
 # wardline threat model
 
 What wardline defends against, what it assumes, and where the boundaries are. Each defense
-links to the integration test that proves it in `crates/wardline-proxy/tests/integration.rs`.
+names the test that proves it. Most live in `crates/wardline-proxy/tests/integration.rs`; the
+full gateway flow (`init` → `up` → MCP session → `audit export`) is
+`crates/wardline-cli/tests/gateway_e2e.rs`.
 
 ## Adversary model
 
@@ -15,6 +17,8 @@ adversary can:
 - attempt SSRF against loopback, link-local metadata endpoints, and internal networks
 - try to widen capabilities when delegating to sub-agents
 - tamper with local execution logs after the fact
+- run a malicious or compromised MCP server that tries to reach back into the client
+  (sampling, roots, elicitation) or returns oversized responses
 
 The adversary does **not** control the proxy, the spooler, or the root operator keys.
 
@@ -37,6 +41,25 @@ The adversary does **not** control the proxy, the spooler, or the root operator 
 - The CRL sync feed is a liveness dependency, not a confidentiality one: a stale feed fails
   closed, never open.
 
+### Local gateway mode (`wardline init` / `wardline up`)
+
+- **One machine, one user account.** The root, agent and proxy keys all live in
+  `~/.wardline/keys` (mode 0600), and `wardline up` keeps the root key in memory so it can
+  re-mint the agent UCAN on expiry, policy change or epoch bump. Anything running as the same
+  OS user can read those keys. Local mode protects against a misbehaving *agent acting through
+  its MCP client*, not against a compromised user account. To split those trust domains, run
+  the gateway as a separate user, or keep the root key offline and mint with `wardline mint`.
+- **The gateway binds what goes through it.** After `init`, the client config no longer
+  contains the real server command or its env (both move to `wardline.toml`, mode 0600), so the
+  MCP client can only reach the server through the gateway. An agent with general shell access
+  could still launch the server binary itself. wardline is the authorization and provenance
+  layer for MCP traffic, not a process sandbox.
+- **The gateway listens on loopback only** (`127.0.0.1` by default). Exposing it on a network
+  interface is out of scope for local mode.
+- **Spawned servers are trusted code.** The proxy launches the commands listed in
+  `[servers.*]`. A malicious entry in `wardline.toml` runs as the gateway's user, so treat
+  that file like a shell script.
+
 ## Threats and defenses
 
 ### Confused-deputy MCP tool calls
@@ -51,8 +74,14 @@ upstream's response tricks the agent into calling tools it was never granted.*
 - PoP binds the exact `mcp://<server>/<tool>` resource string into the signature, so a PoP
   minted for one tool cannot be transplanted to another.
 
+- Discovery is least-privilege too: `tools/list` responses are filtered to tools the leaf token
+  can actually call, so the model is never offered a tool the gateway will refuse.
+- The stdio bridge exposes only `initialize`, `ping`, `tools/list` and `tools/call`. Resources,
+  prompts and every other method get `-32601`. Server-initiated requests from a stdio upstream
+  (sampling, roots, elicitation) are refused by the proxy and never relayed to the client.
+
 Tests: `mcp_confused_deputy_rejected`, `mcp_tool_names_caveat_enforced_at_runtime`,
-`mcp_list_skips_tool_names_caveat`.
+`mcp_list_skips_tool_names_caveat`, `gateway_end_to_end` (filtered discovery, out-of-scope call).
 
 ### Capability escalation across delegation chains
 
@@ -82,9 +111,23 @@ smuggles a different host past string-matching validators (`net://http/example.c
 - Response bodies are read through a streaming byte ceiling (`max_resp_kb`), so a hostile or
   broken upstream cannot exhaust proxy memory.
 
+- **MCP tool-argument guard** (`[egress] inspect_tool_args`, on by default). Before a
+  `tools/call` is forwarded, every URL in its arguments is checked: whole strings, URLs embedded
+  in free text, and nested values, for `http`, `https`, `ws`, `wss`, `ftp` and `gopher`. IP
+  literals are classified after WHATWG normalization, so `http://2852039166/` and
+  `http://0xa9fea9fe/` are caught as `169.254.169.254`. Hostnames are resolved and rejected if
+  any address is non-public. More than 64 URLs in one call fails closed.
+  *This guard is weaker than `net://` egress.* The MCP server opens its own connection later
+  and resolves again, so a hostname that rebinds between the gateway's check and the server's
+  fetch can slip through. IP literals and plainly internal hostnames are reliably blocked. For
+  untrusted fetches, prefer routing egress through `net://` capabilities, which pin the socket.
+- Stdio upstream responses are read with a hard per-message byte ceiling (`max_resp_kb`) and a
+  60s timeout; an upstream that overflows, stalls or desynchronizes is killed and respawned.
+
 Tests: `ssrf_blocks_private_and_loopback_targets`, `net_userinfo_smuggling_rejected`,
 `net_post_private_ip_and_smuggling_rejected`, `net_post_happy_path_forwards_and_decodes`,
-`read_bounded_enforces_ceiling` (ssrf unit test).
+`read_bounded_enforces_ceiling` and `tool_arg_guard` (ssrf unit tests), `gateway_end_to_end`
+(metadata-endpoint call blocked through a real MCP session).
 
 ### Token theft, replay, and staleness
 
@@ -101,9 +144,15 @@ the CRL feed that would invalidate them.*
 - Fail-closed watchdog: tokens with remaining TTL over 120s are rejected when the CRL sync
   watermark is stale. A broken revocation feed degrades availability, never confidentiality.
 
+- Revocations and epoch watermarks are persisted (`crl.json` in local mode, `WARDLINE_CRL_FILE`
+  for the standalone proxy) and merged monotonically on restart, so a restart never forgets a
+  revocation. A remote CRL feed is accepted only for root-signed revocations and
+  signature-verified epoch updates; the sync watermark advances only after a successful fetch.
+
 Tests: `revoke_endpoint_invalidates_leaf`, `unauthorized_revocation_rejected`,
 `epoch_bump_invalidates_old_epoch_tokens`, `expired_token_and_bad_pop_rejected`,
-`mcp_fail_closed_on_epoch_revocation_and_stale_crl`, `unauthorized_epoch_update_rejected`.
+`mcp_fail_closed_on_epoch_revocation_and_stale_crl`, `unauthorized_epoch_update_rejected`,
+`feed_applies_only_root_signed_entries` and `persist_and_reload` (crl unit tests).
 
 ### Log tampering and repudiation
 
@@ -119,15 +168,31 @@ of what it did.*
   with the chain tip as the CAR header root. Anchoring to a public bundler moves the trust
   assumption from local disk to a permanent public ledger.
 
+- **Denials are evidence too.** Every rejected `/invoke` or `/mcp` request produces a signed
+  receipt with `decision: "deny"` and the rejection `reason`, chained into the same session as
+  the allows. A reviewer sees what was attempted, not only what succeeded. When the denial
+  happened before proof-of-possession verified, `actor_did` is the *claimed* DID and is
+  unauthenticated. The receipt attests "a request claiming X was refused", nothing more.
+- `wardline audit export` re-verifies every row (CID, `prev_cid`, sequence, signature, expected
+  gateway signer), flags failures per row, and exits non-zero if anything was tampered with.
+
 Tests: `receipts_are_proxy_signed_and_verifiable`, `end_to_end_invoke_receipt_car_ans104`,
-CLI `verify-car` roundtrip in `crates/wardline-cli/tests/roundtrip.rs`.
+`denials_are_recorded_as_signed_receipts`, CLI `verify-car` roundtrip in
+`crates/wardline-cli/tests/roundtrip.rs`, `gateway_end_to_end` (forged deny→allow rewrite
+detected by `audit export`).
 
 ## Known limitations
 
 - `POST /revoke` without a proof bundle is accepted only from pinned root operators. Non-root
   issuers must present the full ancestry bundle.
-- The CRL/epoch store is in-memory; a proxy restart reopens a window until the first sync.
-  Deployments should re-post revocations and epoch watermarks at startup.
+- The standalone `wardline-proxy` binary keeps CRL state in memory unless `WARDLINE_CRL_FILE`
+  is set. `wardline up` always persists it.
+- Denials are recorded for unauthenticated requests too, so a local process that can reach
+  the loopback gateway can grow the spool. Disk quotas and rate limiting are not implemented.
+- Remote MCP transports (`url`, `http`, `sse` entries) are not wrapped by `init`. The `/mcp`
+  HTTP upstream speaks plain JSON-RPC POST without MCP session management.
+- Each stdio upstream handles one call at a time. Concurrent calls to the same server queue.
+- `control_plane.policy_url` is reserved. The OSS gateway does not fetch remote policy.
 - `max_resp_kb` protects the proxy's memory, not the worker's: a worker that ignores the
   `truncated` flag can still misuse partial upstream data.
 - `fs`/`git` enforcement is advisory against a fully malicious worker, as noted above. Real

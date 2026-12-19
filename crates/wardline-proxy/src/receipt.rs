@@ -3,50 +3,10 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
-use ed25519_dalek::{Signer, SigningKey};
-use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
-use wardline_core::cidutil;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ToolReceipt {
-    pub session_id: String,
-    pub seq: u64,
-    pub prev_cid: String,
-    pub actor_did: String,
-    pub auth_ucan_cid: String,
-    pub capability: serde_json::Value,
-    pub input_sha256: String,
-    pub output_sha256: String,
-    pub ts: u64,
-    /// DID of the proxy key that signed this receipt.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub signer_did: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub sig: String,
-}
-
-impl ToolReceipt {
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        let mut r = self.clone();
-        r.sig = String::new();
-        serde_json::to_vec(&r).expect("receipt serialization is infallible")
-    }
-
-    /// CIDv1 (dag-json codec, sha2-256) of the canonical receipt.
-    pub fn cid(&self) -> String {
-        cidutil::cid_for_bytes(cidutil::CODEC_DAG_JSON, &self.canonical_bytes())
-    }
-
-    pub fn sign(&mut self, key: &SigningKey) {
-        let sig = key.sign(&self.canonical_bytes());
-        self.sig = URL_SAFE_NO_PAD.encode(sig.to_bytes());
-    }
-}
+pub use wardline_core::receipt::{ToolReceipt, DECISION_ALLOW, DECISION_DENY};
 
 /// Per-session chain state: next sequence number and CID of the previous receipt.
 #[derive(Default)]
@@ -55,6 +15,19 @@ pub struct SessionTracker {
 }
 
 impl SessionTracker {
+    /// Atomically allocate the next (seq, prev_cid) for a session and advance the chain with the
+    /// CID produced by `make_cid`. Holding the lock across allocation and advance means two
+    /// concurrent requests in one session can never be issued the same sequence number.
+    pub fn link<F: FnOnce(u64, &str) -> String>(&self, session_id: &str, make_cid: F) -> (u64, String) {
+        let mut inner = self.inner.lock().expect("tracker poisoned");
+        let entry = inner.entry(session_id.to_string()).or_insert_with(|| (0, String::new()));
+        let seq = entry.0;
+        let cid = make_cid(seq, &entry.1);
+        entry.0 += 1;
+        entry.1 = cid.clone();
+        (seq, cid)
+    }
+
     /// Allocate the next (seq, prev_cid) for a session. The first receipt in a session has
     /// `seq = 0` and an empty `prev_cid`.
     pub fn next(&self, session_id: &str) -> (u64, String) {

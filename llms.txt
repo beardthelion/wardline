@@ -1,0 +1,118 @@
+# wardline
+
+> wardline is a drop-in security gateway for MCP (Model Context Protocol) servers. It gives them SSRF protection, UCAN capability scoping (per-server tool allowlists) and tamper-evident, signed audit logs of every allowed and denied tool call.
+
+wardline wraps existing stdio MCP servers in Claude Code, Claude Desktop, Cursor or any `mcp.json`. The MCP client talks to `wardline mcp-stdio`. The gateway (`wardline up`) checks each call against a signed UCAN delegation, blocks tool arguments that point at private/metadata addresses, forwards allowed calls to the real server (which the gateway spawns), and records every decision as a signed, hash-linked receipt in an IPLD CARv1 archive.
+
+## Install (no interaction)
+
+```sh
+cargo install --git https://github.com/beardthelion/wardline wardline-cli --locked
+```
+
+Requires a recent stable Rust toolchain and installs one binary, `wardline`.
+
+## Quickstart for agents
+
+```sh
+wardline --json init --non-interactive          # auto-detect client configs, wrap stdio servers
+wardline --json up &                            # start gateway; first stdout line is a JSON "ready" event
+wardline --json doctor                          # exit 0 = healthy
+# restart the MCP client so it reloads the rewritten config
+```
+
+Scope a server to specific tools during init: `--allow-tools github=search_issues,get_issue`.
+Preview without writing anything: add `--dry-run` (the JSON includes a redacted diff per config).
+Point at a specific config: `--config ./mcp.json` (repeatable). Choose state dir: `--home <dir>` (default `$WARDLINE_HOME` or `~/.wardline`).
+
+## Conventions
+
+- `--json` is a global flag. Every subcommand then prints exactly one JSON document on stdout, except `up` (one ready line, then nothing) and `mcp-stdio` / `demo-server` (stdout is the JSON-RPC protocol). `audit export` prints the report in the chosen `--format`.
+- Errors in `--json` mode print `{"ok": false, "error": "<message>", ...}` on stdout. Exit codes: 1 = command failed, 2 = bad arguments.
+- Nothing destructive: `init` backs up each config it changes to `<file>.bak` (or `<file>.<unix-ts>.bak` if one exists). It only rewrites stdio server entries and keeps every other key and their order. Re-running `init` is idempotent.
+
+## Subcommands
+
+| Command | Purpose | Key flags |
+| --- | --- | --- |
+| `init` | detect configs, create keys + `wardline.toml`, mint agent UCAN, wrap servers | `--config`, `--home`, `--server`, `--allow-tools S=T,T`, `--non-interactive`, `--dry-run`, `--listen`, `--spool-listen`, `--ttl` |
+| `up` | run proxy + provenance spooler from `wardline.toml`; re-mints the agent UCAN when policy, expiry or epoch require | `--home` |
+| `doctor` | health checks: config, key modes, UCAN chain/expiry/epoch, proxy, SSRF guard, CRL watchdog, spool, server commands | `--home` |
+| `audit export` | verified provenance report | `--format json\|jsonl\|csv`, `--since <unix\|YYYY-MM-DD\|RFC3339>`, `--session`, `--decision allow\|deny`, `--output`, `--spool-dir`, `--home` |
+| `mcp-stdio` | stdio bridge used in rewritten client configs | `--home --server <id>` (or `--proxy --worker-key --ucan [--prf]`) |
+| `mcp-call` | one-shot signed MCP call | `--home --server <id> --method tools/list\|tools/call [--tool T] [--args JSON]` |
+| `demo-server` | built-in stdio MCP server (tools: `echo`, `fetch` (no network), `delete_repo` (pretend)) | none |
+| `keygen`, `mint`, `revoke`, `bump-epoch`, `verify-car` | low-level capability and provenance tooling | see `wardline <cmd> --help` |
+
+## JSON output schemas
+
+`init`:
+```json
+{"ok": true, "dry_run": false, "home": "...", "config_file": ".../wardline.toml", "config_existed": false,
+ "identity": {"root_did": "did:key:z6Mk...", "agent_did": "...", "proxy_did": "...", "created_keys": ["root","agent","proxy"]},
+ "agent_ucan": {"path": "...", "cid": "bafkrei...", "exp": 1799999999, "capabilities": [{"with": "mcp://demo/", "can": "mcp/*", "nb": {"tool_names": ["echo"]}}]},
+ "proxy_url": "http://127.0.0.1:8787",
+ "configs": [{"path": "...", "client": "claude-code|claude-code-project|claude-desktop|cursor|cursor-project|mcp-json",
+              "changed": true, "backup": ".../mcp.json.bak", "error": null, "diff": null,
+              "servers": [{"name": "demo", "scope": "mcpServers", "action": "wrap|already_wrapped|skipped", "server_id": "demo", "reason": "..."}]}],
+ "wrapped_servers": ["demo"], "next_steps": ["..."]}
+```
+
+`up` (first stdout line):
+```json
+{"ok": true, "event": "ready", "proxy_url": "...", "spool_listen": "...", "spool_dir": "...", "root_did": "...", "agent_did": "...", "proxy_did": "...", "servers": ["demo"], "crl_source": "local"}
+```
+
+`doctor`:
+```json
+{"ok": true, "home": "...", "fails": 0, "warns": 1,
+ "checks": [{"name": "crl_watchdog", "status": "pass|warn|fail", "detail": "...", "fix": "..."}]}
+```
+Check names: `config`, `key.root`, `key.agent`, `key.proxy`, `agent_ucan`, `policy_sync`, `epoch`, `proxy`, `ssrf_guard`, `tool_arg_guard`, `crl_watchdog`, `proxy_servers`, `spool_link`, `spool_dir`, `spool_listener`, `server.<id>`, `control_plane`.
+
+`audit export --format json` (schema `wardline.audit.v1`):
+```json
+{"schema": "wardline.audit.v1", "generated_at": "2026-12-19T17:33:30Z", "spool_dir": "...", "expected_signer_did": "did:key:...",
+ "filters": {"since": null, "session": null, "decision": null},
+ "summary": {"records": 3, "allow": 1, "deny": 2, "sessions": 1, "verified": 3, "tampered": 0, "unreadable_archives": []},
+ "records": [{"ts": 1797701598, "time": "2026-12-19T17:33:18Z", "session_id": "...", "seq": 0,
+              "decision": "allow|deny", "reason": "403: caveat violation: ...", "agent_did": "did:key:...",
+              "capability": {"with": "mcp://demo/echo", "can": "mcp/call"}, "resource": "mcp://demo/echo", "ability": "mcp/call",
+              "auth_ucan_cid": "bafkrei...", "input_sha256": "<hex>", "output_sha256": "<hex>",
+              "receipt_cid": "baguqeera...", "prev_cid": "baguqeera...|''", "signer_did": "did:key:...",
+              "car_file": "<session>.car", "car_sha256": "<hex>", "block_index": 0, "verified": true, "verify_errors": []}]}
+```
+`jsonl` prints one record object per line. `csv` columns: `time,ts,session_id,seq,decision,reason,agent_did,resource,ability,auth_ucan_cid,input_sha256,output_sha256,receipt_cid,prev_cid,signer_did,car_file,car_sha256,verified`. If any record fails verification, the export exits 1 but still prints the report.
+
+`mcp-call`: `{"ok": true, "status": 200, "session_id": "...", "response": <JSON-RPC response>}`.
+
+## What gets blocked
+
+- A tool not in the server's `tools` allowlist → JSON-RPC error `-32000`, message `wardline denied (403): caveat violation: tool_names: ...`.
+- Tool arguments containing URLs that point at loopback, RFC1918, link-local/cloud metadata (`169.254.169.254`), CGNAT, multicast or reserved addresses (including encodings like `http://2852039166/`) → `-32000 ... egress guard: tool arguments rejected`.
+- MCP methods other than `initialize`, `ping`, `tools/list`, `tools/call` → `-32601`. Resources, prompts and sampling are not exposed through the gateway.
+- `tools/list` only advertises the tools the agent is allowed to call.
+- `net://` egress through `/invoke`: DNS pinned to the validated IP, no redirects, response size capped.
+- Revoked or epoch-bumped tokens. When a remote CRL feed is configured but stale for more than 120s, long-lived tokens are rejected (fail closed).
+
+## Common failure modes
+
+| Symptom | Diagnosis | Fix |
+| --- | --- | --- |
+| Client shows tool errors `proxy unreachable` / `POST .../mcp failed` | `doctor` → `proxy` fail | start `wardline up --home <home>` |
+| Every call `-32000 ... crl sync stale` | `doctor` → `crl_watchdog` fail | control plane unreachable or `$WARDLINE_CONTROL_PLANE_TOKEN` missing, or clear `crl_sync_url` for local-only |
+| Calls `-32000 ... revoked` after `bump-epoch` | `doctor` → `epoch` fail | restart `wardline up`; it re-mints at the new epoch |
+| New tool or policy edit not taking effect | `doctor` → `policy_sync` warn | restart `wardline up` |
+| `upstream '<id>' failed: failed to spawn` | `doctor` → `server.<id>` warn | fix the command or PATH in `[servers.<id>]` |
+| `init` reports `skipped ... remote (http/sse)` | remote transports are not wrapped yet | only stdio servers are wrapped |
+| `cannot bind proxy listener` | port in use | change `[proxy] listen` / `[spool] listen` |
+| `audit export` exits 1 with `tampered > 0` | a CAR archive was modified after signing | inspect `verify_errors` per record; run `wardline verify-car <file>` |
+
+## Files
+
+`<home>/wardline.toml` (policy + servers, 0600, may contain server env secrets), `<home>/keys/{root,agent,proxy}.key` (Ed25519 seeds, 0600), `<home>/agent.ucan.json` (root→agent delegation), `<home>/crl.json` (persisted revocations and epochs), `<home>/spool/<session>.car` (provenance archives).
+
+## More
+
+- README: https://github.com/beardthelion/wardline#readme
+- Threat model: https://github.com/beardthelion/wardline/blob/main/THREAT_MODEL.md

@@ -7,6 +7,7 @@ pub mod chain;
 pub mod cidutil;
 pub mod keys;
 pub mod neturi;
+pub mod receipt;
 pub mod revocation;
 
 pub use attenuation::{
@@ -18,9 +19,10 @@ pub use chain::{
     verify_pop_signature, verify_token_signature, verifying_key_to_did,
 };
 pub use neturi::{mcp_uri_contained, net_uri_contained, ParsedMcpUri, ParsedNetUri};
+pub use receipt::ToolReceipt;
 pub use revocation::{
-    verify_epoch_update, verify_revocation_signature, RevocationStore, SignedEpochUpdate,
-    SignedRevocation,
+    verify_epoch_update, verify_revocation_signature, CrlSnapshot, RevocationStore,
+    SignedEpochUpdate, SignedRevocation,
 };
 
 #[derive(Debug, thiserror::Error)]

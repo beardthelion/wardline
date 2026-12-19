@@ -49,20 +49,37 @@ async fn main() {
         eprintln!("WARNING: WARDLINE_MCP_ALLOW_PRIVATE=1 — private/loopback MCP upstreams allowed (dev/test only)");
     }
 
-    let state = Arc::new(AppState::new(root_dids, operator_key, spool_addr).with_mcp_servers(mcp_servers, mcp_allow_private));
-    state.store.note_sync(now_secs());
-
-    // CRL sync watchdog feeder: in production this is where the signed CRL is re-fetched from the
-    // operator control plane; here it maintains the local freshness watermark.
-    {
-        let state = Arc::clone(&state);
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                state.store.note_sync(now_secs());
-            }
+    let mut app = AppState::new(root_dids, operator_key, spool_addr).with_mcp_servers(mcp_servers, mcp_allow_private);
+    // durable revocations / epoch watermarks
+    if let Some(path) = std::env::var("WARDLINE_CRL_FILE").ok().filter(|s| !s.is_empty()) {
+        let path = std::path::PathBuf::from(path);
+        let snapshot = wardline_proxy::crl::load_snapshot(&path).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(2);
         });
+        app.store.restore(&snapshot);
+        app.crl_persist_path = Some(path);
     }
+    // CRL source: local watermark, or a signed feed from a control plane
+    let source = match std::env::var("WARDLINE_CRL_SYNC_URL").ok().filter(|s| !s.is_empty()) {
+        Some(url) => {
+            app.crl_source = url.clone();
+            wardline_proxy::crl::CrlSource::Remote {
+                url,
+                bearer: std::env::var("WARDLINE_CONTROL_PLANE_TOKEN").ok().filter(|s| !s.is_empty()),
+            }
+        }
+        None => wardline_proxy::crl::CrlSource::Local,
+    };
+    let state = Arc::new(app);
+    if matches!(source, wardline_proxy::crl::CrlSource::Local) {
+        state.store.note_sync(now_secs());
+    }
+    tokio::spawn(wardline_proxy::crl::run_sync_loop(
+        Arc::clone(&state),
+        source,
+        std::time::Duration::from_secs(30),
+    ));
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await.expect("bind failed");
     eprintln!("wardline-proxy listening on 0.0.0.0:{port}");
