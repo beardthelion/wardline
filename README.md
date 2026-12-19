@@ -14,7 +14,7 @@ for a security review.
 ## 60-second quickstart
 
 ```sh
-# 1. install (one binary: `wardline`)
+# 1. install (one binary: `wardline`); add `--tag v0.2.0` to pin the release
 cargo install --git https://github.com/beardthelion/wardline wardline-cli --locked
 
 # 2. wrap your MCP servers (auto-detects configs; backs each one up to *.bak first)
@@ -70,6 +70,18 @@ send newline-delimited JSON-RPC to drive it exactly as an MCP client would.
 
 Trust assumptions and limits are in [THREAT_MODEL.md](THREAT_MODEL.md). One to know up front: wardline
 controls what reaches the MCP server. It does not sandbox what the server process itself can do.
+
+### Practical limits in v0.2
+
+- **Only stdio servers are wrapped.** Remote `url`/`http`/`sse` entries are left as they are and
+  reported as `skipped`.
+- **The tool-argument SSRF check applies to every server.** Tools that legitimately take local
+  URLs, such as browser automation driving `http://localhost:3000`, are blocked. Set
+  `[egress] inspect_tool_args = false` if you need that; there is no per-server switch yet.
+- **One call at a time per server, 60 seconds each.** Calls to the same server queue, and a call
+  that runs longer than 60 seconds is cut off (the server is restarted).
+- **Run `wardline init` from an installed binary.** Rewritten entries point at the `wardline`
+  binary that ran `init`. Running it from `target/debug` ties your MCP config to a build directory.
 
 ## How it works
 
@@ -224,6 +236,8 @@ must be carried unchanged.
   `"nnc": "epoch:<N>:<uuid>"` with `N < min_epoch` is immediately invalid.
 - Fail-closed watchdog: delegations with a remaining TTL over 120s are rejected when the CRL sync
   watermark is stale.
+- Revocations and epoch watermarks persist across restarts: `wardline up` keeps them in
+  `<home>/crl.json`, and the standalone proxy does the same when `WARDLINE_CRL_FILE` is set.
 
 ## Low-level usage
 
@@ -241,8 +255,9 @@ cargo run -p wardline-spool
 # terminal 2: enforcement proxy
 WARDLINE_PORT=8080 \
 WARDLINE_ROOT_DIDS=did:key:z6Mk... \
-WARDLINE_OPERATOR_KEY=<64-hex-char-ed25519-seed> \
+WARDLINE_PROXY_KEY_HEX=<64-hex-char-ed25519-seed> \
 WARDLINE_SPOOL_ADDR=127.0.0.1:7745 \
+WARDLINE_CRL_FILE=./crl.json \
 cargo run -p wardline-proxy
 ```
 
@@ -276,9 +291,10 @@ cargo run -p wardline-proxy
 #### Proxy HTTP endpoints
 
 - `POST /invoke` — `{ ucan_token, prf_tokens, pop_signature, pop_timestamp, worker_did, capability: {with, can}, params, session_id? }`
-  - `net/get` and `net/post` are executed through the SSRF guard: `params.path`, `params.port`,
+  - `net/get` and `net/post` are executed through the SSRF guard: `params.path`,
     `params.headers` (allowlisted: `content-type`, `accept`, `authorization`, `user-agent`,
-    `x-*`), and `params.body` / `params.body_b64` are forwarded; responses return `status`,
+    `x-*`), and `params.body` / `params.body_b64` are forwarded. The target port comes from the
+    capability URI (`net://https/host:8443/`), never from params. Responses return `status`,
     `body` (utf8) or `body_b64`, `body_sha256`, `body_len`, `truncated`, `pinned_addr`.
 - `POST /mcp` — MCP JSON-RPC gateway: `{ auth: {ucan_token, prf_tokens, pop_signature, pop_timestamp, worker_did, session_id?}, server, rpc }`
   where `rpc` is a `tools/list` or `tools/call` request. PoP signs the canonical rpc bytes against
@@ -287,8 +303,10 @@ cargo run -p wardline-proxy
   proxy spawns). `tools/call` arguments are scanned for non-public URLs, and `tools/list` results
   are filtered to callable tools. Every `tools/call` and every denial emits a signed hash-linked
   receipt with a `decision` (`allow`/`deny`) and `reason`.
-- `POST /revoke` — `{ revocation, target_token, prf_tokens }`
-- `POST /epoch` — `{ did, epoch, ts, sig }` (signed by the operator DID)
+- `POST /revoke` — `{ revocation, target_token?, prf_tokens? }`. Without the token and its proof
+  bundle, only revocations signed by a pinned root are accepted.
+- `POST /epoch` — `{ iss, target_did, min_epoch, ts, sig }` (a `SignedEpochUpdate`; `iss` must be
+  the target DID or a pinned root)
 - `GET /health` — CRL sync freshness and source, epoch watermarks, spooler connectivity, version,
   `egress_block_private`, `mcp_arg_guard`, and configured MCP server ids
 
