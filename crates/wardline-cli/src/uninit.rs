@@ -7,14 +7,14 @@
 
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
 use crate::config::{default_home, ServerConfig, WardlineConfig, CONFIG_FILE};
 use crate::init::{
-    absolute, backup_path, classify, detect, is_wrapped, line_diff, redact, replace_preserving_mode, scope_map,
-    scope_map_mut, DetectedConfig,
+    absolute, backup_path, classify, detect, is_wrapped, line_diff, redact, replace_preserving_mode, same_path,
+    scope_map, scope_map_mut, DetectedConfig,
 };
 use crate::ojson::OJson;
 use crate::{CmdError, CmdOutput};
@@ -82,7 +82,7 @@ pub fn restore_entry(wrapped: &OJson, server: &ServerConfig, implied_cwd: Option
         entry.set("env", OJson::Object(env));
     }
     if let Some(cwd) = &server.cwd {
-        if Some(cwd.as_str()) != implied_cwd {
+        if !implied_cwd.is_some_and(|i| same_path(Path::new(i), Path::new(cwd))) {
             entry.set("cwd", OJson::String(cwd.clone()));
         }
     }
@@ -100,19 +100,21 @@ pub fn cmd_uninit(args: UninitArgs) -> Result<CmdOutput, CmdError> {
         sources.sort();
         sources.dedup();
         for p in sources {
-            if p.is_file() && !v.iter().any(|d| d.path == p) {
+            if p.is_file() && !v.iter().any(|d| same_path(&d.path, &p)) {
                 v.push(classify(&p, &cwd));
             }
         }
         v
     } else {
-        let mut v = Vec::new();
+        let mut v: Vec<DetectedConfig> = Vec::new();
         for p in &args.config {
             let p = absolute(p);
             if !p.is_file() {
                 return Err(format!("--config {} does not exist", p.display()).into());
             }
-            v.push(classify(&p, &cwd));
+            if !v.iter().any(|d| same_path(&d.path, &p)) {
+                v.push(classify(&p, &cwd));
+            }
         }
         v
     };
@@ -148,7 +150,7 @@ pub fn cmd_uninit(args: UninitArgs) -> Result<CmdOutput, CmdError> {
                 let wargs = entry.get("args").and_then(OJson::str_array).unwrap_or_default();
                 // only entries that belong to this home
                 let entry_home = flag_value(&wargs, "--home").map(PathBuf::from).unwrap_or_else(default_home);
-                if absolute(&entry_home) != home {
+                if !same_path(&entry_home, &home) {
                     continue;
                 }
                 let id = flag_value(&wargs, "--server").unwrap_or_default();
@@ -301,5 +303,29 @@ mod tests {
         );
         let restored = restore_entry(&wrapped, &server, None);
         assert_eq!(restored.get("cwd").and_then(OJson::as_str), Some("/proj"));
+    }
+
+    /// macOS: `/var` is a symlink to `/private/var`, so the detected path and the `source`
+    /// recorded at init can name the same file differently.
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_paths_are_the_same_config() {
+        let root = std::env::temp_dir().join(format!("wardline-uninit-link-{}", std::process::id()));
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = root.join("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        std::fs::write(real.join("mcp.json"), "{}").unwrap();
+        assert!(same_path(&real.join("mcp.json"), &link.join("mcp.json")));
+        assert!(same_path(&real, &link));
+        assert!(!same_path(&real, &root));
+
+        // the implied cwd spelled through the symlink is still implied
+        let wrapped: OJson = serde_json::from_str(r#"{"command":"wardline","args":["mcp-stdio"]}"#).unwrap();
+        let server = ServerConfig { command: "x".into(), cwd: Some(link.display().to_string()), ..Default::default() };
+        let restored = restore_entry(&wrapped, &server, Some(&real.display().to_string()));
+        assert!(restored.get("cwd").is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

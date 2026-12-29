@@ -153,7 +153,7 @@ pub fn detect(cwd: &Path) -> Vec<DetectedConfig> {
     let mut seen = Vec::new();
     let mut out = Vec::new();
     for c in candidates {
-        if c.is_file() && !seen.contains(&c) {
+        if c.is_file() && !seen.iter().any(|s: &PathBuf| same_path(s, &c)) {
             seen.push(c.clone());
             out.push(classify(&c, cwd));
         }
@@ -320,6 +320,15 @@ pub(crate) fn backup_path(path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.{}.bak", path.display(), now_secs()))
 }
 
+/// Same file or directory, looking through symlinks (macOS `/var` -> `/private/var`, symlinked
+/// homes). Falls back to comparing absolute paths when either side does not exist.
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => absolute(a) == absolute(b),
+    }
+}
+
 pub(crate) fn absolute(p: &Path) -> PathBuf {
     if p.is_absolute() {
         p.to_path_buf()
@@ -443,7 +452,7 @@ pub fn cmd_init(args: InitArgs) -> Result<CmdOutput, CmdError> {
                     }
                     let entry_home = wargs.iter().position(|a| a == "--home").and_then(|i| wargs.get(i + 1)).map(PathBuf::from);
                     let current = entry.get("command").and_then(OJson::as_str).unwrap_or("");
-                    let ours = entry_home.map(|h| absolute(&h) == home).unwrap_or(false);
+                    let ours = entry_home.map(|h| same_path(&h, &home)).unwrap_or(false);
                     if ours && rebind && Path::new(current) != wardline_bin {
                         let mut updated = entry.clone();
                         updated.set("command", OJson::String(wardline_bin.display().to_string()));
