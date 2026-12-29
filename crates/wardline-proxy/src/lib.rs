@@ -805,7 +805,8 @@ async fn mcp_enforce_and_forward(
     }
 
     let max_kb = limits.max_resp_kb.unwrap_or(state.max_resp_kb);
-    let mut output = forward_upstream(state, upstream, &req.server, rpc, rpc_bytes, max_kb).await?;
+    let mut output =
+        forward_upstream(state, upstream, req, rpc, rpc_bytes, max_kb).await?;
     if can == "mcp/list" {
         filter_tool_list(&mut output, &req.auth.ucan_token, &req.server);
     }
@@ -829,20 +830,44 @@ fn filter_tool_list(output: &mut Value, token: &UcanToken, server: &str) {
     });
 }
 
+/// Re-run the revocation, epoch and sync-watchdog checks for the whole chain. Called right
+/// before forwarding, after any wait for a stdio pool slot, so a revocation or epoch bump that
+/// commits while a call is queued still stops that call.
+fn recheck_revocation(
+    state: &Arc<AppState>,
+    req: &McpRequest,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let fail = |e: WardlineError| err_response(wardline_status(&e), e);
+    let ancestry = collect_ancestry(&req.auth.ucan_token, &req.auth.prf_tokens).map_err(fail)?;
+    let issuers: Vec<String> = ancestry.into_iter().collect();
+    state
+        .store
+        .check_chain(&req.auth.ucan_token, &req.auth.prf_tokens, &issuers, now_secs())
+        .map_err(fail)
+}
+
 async fn forward_upstream(
     state: &Arc<AppState>,
     upstream: &McpUpstream,
-    server: &str,
+    req: &McpRequest,
     rpc: &Value,
     rpc_bytes: &[u8],
     max_kb: u64,
 ) -> Result<Value, (StatusCode, Json<Value>)> {
+    let server = req.server.as_str();
     let id = rpc.get("id").cloned().unwrap_or(Value::Null);
     match upstream {
-        McpUpstream::Stdio(stdio) => stdio.call(rpc, max_kb * 1024).await.map_err(|e| {
-            err_response(StatusCode::BAD_GATEWAY, format!("upstream '{server}' failed: {e}"))
-        }),
+        McpUpstream::Stdio(stdio) => {
+            let permit = stdio.acquire().await.map_err(|e| {
+                err_response(StatusCode::BAD_GATEWAY, format!("upstream '{server}' failed: {e}"))
+            })?;
+            recheck_revocation(state, req)?;
+            stdio.call_with_permit(permit, rpc, max_kb * 1024).await.map_err(|e| {
+                err_response(StatusCode::BAD_GATEWAY, format!("upstream '{server}' failed: {e}"))
+            })
+        }
         McpUpstream::Http(url) => {
+            recheck_revocation(state, req)?;
             // forward through the pinning client (no redirects, streaming ceiling)
             let upstream_headers = vec![
                 ("content-type".to_string(), "application/json".to_string()),

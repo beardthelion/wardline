@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 
 /// MCP protocol revision the proxy speaks to stdio upstreams.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -172,9 +172,25 @@ impl StdioUpstream {
         Ok(session)
     }
 
+    /// Wait for a free slot in this server's pool. Calls beyond `max_concurrency` queue here.
+    pub async fn acquire(&self) -> Result<SemaphorePermit<'_>, UpstreamError> {
+        self.permits.acquire().await.map_err(|_| UpstreamError::Io("upstream closed".into()))
+    }
+
     /// Forward one JSON-RPC request and return the upstream response with the caller's id.
     pub async fn call(&self, rpc: &Value, max_bytes: u64) -> Result<Value, UpstreamError> {
-        let _permit = self.permits.acquire().await.map_err(|_| UpstreamError::Io("upstream closed".into()))?;
+        let permit = self.acquire().await?;
+        self.call_with_permit(permit, rpc, max_bytes).await
+    }
+
+    /// Forward one JSON-RPC request while holding a permit from [`Self::acquire`]. Lets the
+    /// caller run a last authorization check after any queue wait and before anything is sent.
+    pub async fn call_with_permit(
+        &self,
+        _permit: SemaphorePermit<'_>,
+        rpc: &Value,
+        max_bytes: u64,
+    ) -> Result<Value, UpstreamError> {
         // a permit guarantees a free slot: every other permit holder holds at most one
         let mut guard = match self.slots.iter().find_map(|s| s.try_lock().ok()) {
             Some(g) => g,
