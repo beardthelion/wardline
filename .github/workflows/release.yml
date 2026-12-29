@@ -29,10 +29,8 @@ jobs:
             os: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04-arm
-          # Intel macOS is cross-compiled on Apple Silicon (Intel runners are being retired)
           - target: x86_64-apple-darwin
-            os: macos-15
-            cross: true
+            os: macos-15-intel
           - target: aarch64-apple-darwin
             os: macos-15
     runs-on: ${{ matrix.os }}
@@ -44,7 +42,6 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - name: test
-        if: ${{ !matrix.cross }}
         run: cargo test --workspace --locked
       - name: build
         run: cargo build --release --locked -p wardline-cli --target ${{ matrix.target }}
@@ -64,8 +61,11 @@ jobs:
           name: wardline-${{ matrix.target }}
           path: dist/*.tar.gz*
 
+  # Publishes whatever built, so a platform stuck in a runner queue does not block the release.
+  # Re-dispatch this workflow with the tag later to add missing archives (uploads overwrite).
   publish:
     needs: build
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -77,6 +77,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          ls dist/*.tar.gz >/dev/null 2>&1 || { echo "no archives were built"; exit 1; }
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --generate-notes --verify-tag
+          gh release download "$TAG" --pattern '*.sha256' --dir prev 2>/dev/null || true
+          cp -n prev/*.sha256 dist/ 2>/dev/null || true
           (cd dist && cat *.sha256 > SHA256SUMS)
           gh release upload "$TAG" dist/*.tar.gz dist/*.sha256 dist/SHA256SUMS --clobber
