@@ -227,14 +227,14 @@ fn gateway_end_to_end() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let report = loop {
         let r = json_out(&["--json", "audit", "export", "--format", "json", "--home", home_s], &project);
-        if r["summary"]["records"].as_u64() == Some(3) || Instant::now() > deadline {
+        if r["summary"]["records"].as_u64() == Some(4) || Instant::now() > deadline {
             break r;
         }
         std::thread::sleep(Duration::from_millis(100));
     };
     assert_eq!(report["schema"], "wardline.audit.v1");
-    assert_eq!(report["summary"]["records"], 3, "report: {report}");
-    assert_eq!(report["summary"]["allow"], 1);
+    assert_eq!(report["summary"]["records"], 4, "report: {report}");
+    assert_eq!(report["summary"]["allow"], 2);
     assert_eq!(report["summary"]["deny"], 2);
     assert_eq!(report["summary"]["tampered"], 0);
     assert_eq!(report["summary"]["sessions"], 1);
@@ -259,15 +259,17 @@ fn gateway_end_to_end() {
     }
     assert_eq!(records[1]["prev_cid"], records[0]["receipt_cid"]);
     assert_eq!(records[2]["prev_cid"], records[1]["receipt_cid"]);
-    assert_eq!((records[0]["decision"].as_str(), records[0]["resource"].as_str()), (Some("allow"), Some("mcp://demo/echo")));
-    assert_eq!((records[1]["decision"].as_str(), records[1]["resource"].as_str()), (Some("deny"), Some("mcp://demo/delete_repo")));
-    assert_eq!((records[2]["decision"].as_str(), records[2]["resource"].as_str()), (Some("deny"), Some("mcp://demo/fetch")));
-    assert!(records[2]["reason"].as_str().unwrap().contains("egress guard"));
+    assert_eq!(records[3]["prev_cid"], records[2]["receipt_cid"]);
+    assert_eq!((records[0]["decision"].as_str(), records[0]["resource"].as_str()), (Some("allow"), Some("mcp://demo/")));
+    assert_eq!((records[1]["decision"].as_str(), records[1]["resource"].as_str()), (Some("allow"), Some("mcp://demo/echo")));
+    assert_eq!((records[2]["decision"].as_str(), records[2]["resource"].as_str()), (Some("deny"), Some("mcp://demo/delete_repo")));
+    assert_eq!((records[3]["decision"].as_str(), records[3]["resource"].as_str()), (Some("deny"), Some("mcp://demo/fetch")));
+    assert!(records[3]["reason"].as_str().unwrap().contains("egress guard"));
 
     // csv and jsonl render the same records
     let (ok, csv, _) = wardline(&["audit", "export", "--format", "csv", "--home", home_s], &project);
     assert!(ok);
-    assert_eq!(csv.lines().count(), 4);
+    assert_eq!(csv.lines().count(), 5);
     assert!(csv.starts_with("time,ts,session_id,seq,decision,"));
     let (ok, jsonl, _) = wardline(&["audit", "export", "--format", "jsonl", "--decision", "deny", "--home", home_s], &project);
     assert!(ok);
@@ -279,7 +281,7 @@ fn gateway_end_to_end() {
     let car = home.join("spool").join(records[0]["car_file"].as_str().unwrap());
     let verify = json_out(&["--json", "verify-car", car.to_str().unwrap(), "--proxy-did", proxy_did], &project);
     assert_eq!(verify["ok"], true);
-    assert_eq!(verify["receipts"], 3);
+    assert_eq!(verify["receipts"], 4);
 
     // --- tamper evidence: rewrite a deny into an allow inside a copied archive
     let tampered_dir = root.join("tampered");

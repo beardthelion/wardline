@@ -709,26 +709,24 @@ async fn mcp_handler(
 
     match mcp_enforce_and_forward(&state, &req, method, can, &resource, &rpc_bytes, &body_sha256, now).await {
         Ok(output) => {
-            // emit a signed receipt for every proxied tools/call
-            if can == "mcp/call" {
-                let output_bytes = serde_json::to_vec(&output).expect("output serialization is infallible");
-                emit_receipt(
-                    &state,
-                    ReceiptInput {
-                        session_id: req.auth.session_id.as_deref(),
-                        worker_did: &req.auth.worker_did,
-                        auth_ucan_cid: &req.auth.ucan_token.cid(),
-                        with: &resource,
-                        can,
-                        input_sha256: &body_sha256,
-                        output_bytes: &output_bytes,
-                        decision: DECISION_ALLOW,
-                        reason: "",
-                    },
-                    now,
-                )
-                .await;
-            }
+            // emit a signed receipt for every allowed request (tools/call and tools/list)
+            let output_bytes = serde_json::to_vec(&output).expect("output serialization is infallible");
+            emit_receipt(
+                &state,
+                ReceiptInput {
+                    session_id: req.auth.session_id.as_deref(),
+                    worker_did: &req.auth.worker_did,
+                    auth_ucan_cid: &req.auth.ucan_token.cid(),
+                    with: &resource,
+                    can,
+                    input_sha256: &body_sha256,
+                    output_bytes: &output_bytes,
+                    decision: DECISION_ALLOW,
+                    reason: "",
+                },
+                now,
+            )
+            .await;
             Ok(Json(output))
         }
         Err(err) => {

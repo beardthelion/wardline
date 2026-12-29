@@ -93,6 +93,9 @@ caveats.*
   chain invalid before execution.
 - `tool_names` allowlists may only shrink; a leaf that widens `["a"]` to `["a","b"]` is
   rejected regardless of which tool is actually called.
+- An absent `tool_names` caveat leaves tool calls unrestricted; a present one is an allowlist,
+  so `tool_names: []` allows no tool. A child cannot widen a restricted parent by delegating
+  an empty list.
 
 Tests: `tool_names_escalation_across_chain_rejected`, `traversal_and_capability_escalation_rejected`,
 core attenuation unit tests in `crates/wardline-core/src/attenuation.rs`.
@@ -147,6 +150,13 @@ the CRL feed that would invalidate them.*
 - Revocation requires the issuer or a verified chain ancestor; unauthorized revocations are
   rejected. Epoch watermarks invalidate every token carrying an older `"epoch:<N>:<uuid>"` nonce
   in one signed `POST /epoch`.
+- Revocation covers the whole chain: the leaf and every proof ancestor are checked, so revoking
+  a root or intermediate token blocks all tokens delegated from it.
+- Epoch checks are fail-closed on missing epochs: a token without a parseable epoch counts as
+  epoch 0, and a delegated child may not drop or lower its parent's epoch.
+- `/mcp` re-runs the revocation, epoch and sync-watchdog checks for the whole chain right before
+  forwarding, after any wait for a stdio server slot. A revocation or epoch bump committed while
+  a call is queued still denies it, with a deny receipt.
 - Fail-closed watchdog: tokens with remaining TTL over 120s are rejected when the CRL sync
   watermark is stale. A broken revocation feed degrades availability, never confidentiality.
 
@@ -174,6 +184,7 @@ of what it did.*
   with the chain tip as the CAR header root. Anchoring to a public bundler moves the trust
   assumption from local disk to a permanent public ledger.
 
+- Every decided `/mcp` request gets exactly one receipt, including an allowed `tools/list`.
 - **Denials are evidence too.** Every rejected `/invoke` or `/mcp` request produces a signed
   receipt with `decision: "deny"` and the rejection `reason`, chained into the same session as
   the allows. A reviewer sees what was attempted, not only what succeeded. When the denial

@@ -255,7 +255,12 @@ must be carried unchanged.
 - A `SignedRevocation` is valid only when its issuer is the target token's issuer or a verified
   ancestor in the token's proof chain, and the signature verifies.
 - `POST /epoch` bumps a root operator's `min_epoch` watermark; any token carrying
-  `"nnc": "epoch:<N>:<uuid>"` with `N < min_epoch` is immediately invalid.
+  `"nnc": "epoch:<N>:<uuid>"` with `N < min_epoch` is immediately invalid. A token without a
+  parseable epoch counts as epoch 0. A delegated child may not drop or lower its parent's epoch.
+- Revoking a token's CID also blocks every descendant delegated from it: the leaf and each of
+  its proof ancestors are checked.
+- Revocation and epoch checks run again right before a `/mcp` request is forwarded, after any
+  wait for a stdio server slot, so a revocation committed while a call is queued still stops it.
 - Fail-closed watchdog: delegations with a remaining TTL over 120s are rejected when the CRL sync
   watermark is stale.
 - Revocations and epoch watermarks persist across restarts: `wardline up` keeps them in
