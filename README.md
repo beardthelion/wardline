@@ -15,7 +15,7 @@ for a security review.
 
 ```sh
 # 1. install one binary, `wardline`: a release archive (Linux/macOS, x86_64/arm64) from
-#    https://github.com/beardthelion/wardline/releases, or build it (add `--tag v0.2.1` to pin)
+#    https://github.com/beardthelion/wardline/releases, or build it (add `--tag v0.2.2` to pin)
 cargo install --git https://github.com/beardthelion/wardline wardline-cli --locked
 
 # 2. wrap your MCP servers (auto-detects configs; backs each one up to *.bak first)
