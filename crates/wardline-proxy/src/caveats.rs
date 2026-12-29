@@ -139,8 +139,10 @@ pub fn enforce_runtime_caveats(
     }
 
     if cap.with.starts_with("mcp://") && can != "mcp/list" {
-        let tool_names = str_list(nb.get("tool_names"));
-        if !tool_names.is_empty() {
+        // an absent tool_names caveat is unrestricted; a present one (even empty or malformed)
+        // is an allowlist, so `[]` allows no tool
+        if let Some(value) = nb.get("tool_names") {
+            let tool_names = str_list(Some(value));
             let tool = params
                 .get("name")
                 .or_else(|| params.get("tool"))
