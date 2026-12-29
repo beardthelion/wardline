@@ -369,7 +369,7 @@ fn verify_delegation(
     // revocation / epoch / sync watchdog over the token plus its issuer ancestry
     let ancestry = collect_ancestry(ucan_token, prf_tokens).map_err(fail)?;
     let issuers: Vec<String> = ancestry.into_iter().collect();
-    state.store.check_token(ucan_token, &issuers, now).map_err(fail)?;
+    state.store.check_chain(ucan_token, prf_tokens, &issuers, now).map_err(fail)?;
 
     // the leaf token must actually grant the requested capability
     capability_granted(ucan_token, resource, can).map_err(fail)?;

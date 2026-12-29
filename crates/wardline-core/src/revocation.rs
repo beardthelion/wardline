@@ -238,6 +238,63 @@ impl RevocationStore {
         self.inner.read().expect("store poisoned").last_sync_ts
     }
 
+    /// CID revocation and epoch watermark for one token. A token without a parseable
+    /// `"epoch:<N>:<uuid>"` nonce counts as epoch 0, so it fails closed once any governing
+    /// watermark has been raised.
+    fn check_revocation_and_epoch(
+        inner: &StoreInner,
+        token: &UcanToken,
+        issuer_dids: &[String],
+    ) -> Result<(), WardlineError> {
+        let cid = token.cid();
+        if inner.revoked.contains(&cid) {
+            return Err(WardlineError::Revoked(format!("token cid {cid} is revoked")));
+        }
+        let epoch = token.nnc_epoch().unwrap_or(0);
+        for did in issuer_dids {
+            let min = inner.min_epochs.get(did).copied().unwrap_or(0);
+            if epoch < min {
+                return Err(WardlineError::Revoked(format!(
+                    "token epoch {epoch} is below minimum epoch {min} for {did}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check a delegation chain against the revocation store: CID revocation and epoch watermark
+    /// for the leaf and every proof ancestor reachable through `prf`, plus the fail-closed sync
+    /// watchdog on the leaf. Revoking any token in a chain therefore blocks all of its
+    /// descendants. `proofs` must contain every token referenced by `token.prf` transitively
+    /// (already guaranteed by chain verification); a missing proof fails closed.
+    pub fn check_chain(
+        &self,
+        token: &UcanToken,
+        proofs: &[UcanToken],
+        issuer_dids: &[String],
+        now: u64,
+    ) -> Result<(), WardlineError> {
+        self.check_token(token, issuer_dids, now)?;
+        let proof_map: HashMap<String, &UcanToken> = proofs.iter().map(|t| (t.cid(), t)).collect();
+        let inner = self.inner.read().expect("store poisoned");
+        let mut visited: HashSet<String> = HashSet::new();
+        visited.insert(token.cid());
+        let mut stack: Vec<&UcanToken> = vec![token];
+        while let Some(t) = stack.pop() {
+            for prf_cid in &t.prf {
+                let parent = proof_map.get(prf_cid).copied().ok_or_else(|| {
+                    WardlineError::NotAuthorized(format!("missing proof token for cid {prf_cid}"))
+                })?;
+                if !visited.insert(prf_cid.clone()) {
+                    continue;
+                }
+                Self::check_revocation_and_epoch(&inner, parent, issuer_dids)?;
+                stack.push(parent);
+            }
+        }
+        Ok(())
+    }
+
     /// Check a token against the revocation store: CID revocation, epoch watermark, and the
     /// fail-closed sync watchdog. `issuer_dids` should include the token issuer plus any
     /// ancestor issuers whose epochs govern the chain.
@@ -247,21 +304,8 @@ impl RevocationStore {
         issuer_dids: &[String],
         now: u64,
     ) -> Result<(), WardlineError> {
-        let cid = token.cid();
         let inner = self.inner.read().expect("store poisoned");
-        if inner.revoked.contains(&cid) {
-            return Err(WardlineError::Revoked(format!("token cid {cid} is revoked")));
-        }
-        if let Some(epoch) = token.nnc_epoch() {
-            for did in issuer_dids {
-                let min = inner.min_epochs.get(did).copied().unwrap_or(0);
-                if epoch < min {
-                    return Err(WardlineError::Revoked(format!(
-                        "token epoch {epoch} is below minimum epoch {min} for {did}"
-                    )));
-                }
-            }
-        }
+        Self::check_revocation_and_epoch(&inner, token, issuer_dids)?;
         // fail-closed watchdog: long-lived delegations require a fresh CRL sync
         let remaining_ttl = token.exp.saturating_sub(now);
         if remaining_ttl > LONG_TTL_THRESHOLD_SECS {

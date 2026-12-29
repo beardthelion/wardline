@@ -233,6 +233,23 @@ pub fn verify_delegation_hop(parent: &UcanToken, child: &UcanToken) -> Result<()
             "child exp is later than parent exp".into(),
         ));
     }
+    // epoch monotonicity: a child may not drop or lower its parent's epoch, otherwise it could
+    // escape an epoch watermark that invalidates the parent
+    if let Some(parent_epoch) = parent.nnc_epoch() {
+        match child.nnc_epoch() {
+            Some(child_epoch) if child_epoch >= parent_epoch => {}
+            Some(child_epoch) => {
+                return Err(WardlineError::Attenuation(format!(
+                    "child epoch {child_epoch} is lower than parent epoch {parent_epoch}"
+                )));
+            }
+            None => {
+                return Err(WardlineError::Attenuation(format!(
+                    "child drops parent epoch {parent_epoch}: missing or unparseable nnc"
+                )));
+            }
+        }
+    }
     for child_cap in &child.att {
         // traversal in child paths is a hard error regardless of coverage
         if has_traversal(&child_cap.with) {
