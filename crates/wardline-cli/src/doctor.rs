@@ -201,9 +201,22 @@ pub async fn cmd_doctor(args: DoctorArgs) -> Result<CmdOutput, CmdError> {
         }
         for (id, s) in &cfg.servers {
             let name = format!("server.{id}");
+            if let Err(e) = s.validate() {
+                checks.fail(&name, format!("invalid settings: {e}"), &format!("fix [servers.{id}] in wardline.toml"));
+                continue;
+            }
             if command_resolvable(&s.command, s.cwd.as_deref()) {
                 let scope = if s.tools.iter().any(|t| t == "*") { "all tools".to_string() } else { format!("tools {:?}", s.tools) };
-                checks.pass(&name, format!("`{}` found; {scope}", s.command));
+                let limits = s.stdio_limits();
+                let guard = match (s.inspect_tool_args.unwrap_or(cfg.egress.inspect_tool_args), s.allow_arg_hosts.is_empty()) {
+                    (false, _) => "arg guard off".to_string(),
+                    (true, true) => "arg guard on".to_string(),
+                    (true, false) => format!("arg guard on, allows {:?}", s.allow_arg_hosts),
+                };
+                checks.pass(
+                    &name,
+                    format!("`{}` found; {scope}; {guard}; timeout {}s x{}", s.command, limits.timeout.as_secs(), limits.max_concurrency),
+                );
             } else {
                 checks.warn(&name, format!("command `{}` not found on PATH", s.command), "install it or use an absolute path in wardline.toml");
             }

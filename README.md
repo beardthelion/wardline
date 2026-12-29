@@ -14,7 +14,8 @@ for a security review.
 ## 60-second quickstart
 
 ```sh
-# 1. install (one binary: `wardline`); add `--tag v0.2.0` to pin the release
+# 1. install one binary, `wardline`: a release archive (Linux/macOS, x86_64/arm64) from
+#    https://github.com/beardthelion/wardline/releases, or build it (add `--tag v0.2.1` to pin)
 cargo install --git https://github.com/beardthelion/wardline wardline-cli --locked
 
 # 2. wrap your MCP servers (auto-detects configs; backs each one up to *.bak first)
@@ -27,6 +28,10 @@ wardline doctor
 
 # 4. restart your MCP client. Tool calls now go through wardline.
 wardline audit export --format csv
+
+# undo: put the original server entries back (keys and wardline.toml are kept)
+wardline uninit --dry-run
+wardline uninit --non-interactive
 ```
 
 For agents and CI, add `--json` to any command for machine-readable stdout. See [`llms.txt`](llms.txt)
@@ -34,8 +39,8 @@ for the full schema reference.
 
 ### Try it without touching your real config
 
-The built-in `demo-server` is a harmless MCP server with `echo`, `fetch` (no network access) and a
-pretend-destructive `delete_repo` tool:
+The built-in `demo-server` is a harmless MCP server with `echo`, `fetch` (no network access), a
+pretend-destructive `delete_repo` tool, and `sleep` (for trying timeouts):
 
 ```sh
 mkdir wardline-demo && cd wardline-demo
@@ -75,13 +80,17 @@ controls what reaches the MCP server. It does not sandbox what the server proces
 
 - **Only stdio servers are wrapped.** Remote `url`/`http`/`sse` entries are left as they are and
   reported as `skipped`.
-- **The tool-argument SSRF check applies to every server.** Tools that legitimately take local
-  URLs, such as browser automation driving `http://localhost:3000`, are blocked. Set
-  `[egress] inspect_tool_args = false` if you need that; there is no per-server switch yet.
-- **One call at a time per server, 60 seconds each.** Calls to the same server queue, and a call
-  that runs longer than 60 seconds is cut off (the server is restarted).
+- **Tools that legitimately take local URLs need an exception.** Browser automation driving
+  `http://localhost:3000`, for example, is blocked by the tool-argument SSRF check until you add
+  `allow_arg_hosts = ["localhost:3000"]` (or `inspect_tool_args = false`) to that server's
+  `[servers.<id>]` section. Exceptions match the URL's literal host, never what it resolves to.
+- **60 seconds per call and one process per server, by default.** Raise `timeout_secs` (up to
+  3600) for long-running tools. `max_concurrency` (up to 16) runs that many server processes in
+  parallel. Each is a separate process, so servers that keep per-process state may see calls
+  spread across instances.
 - **Run `wardline init` from an installed binary.** Rewritten entries point at the `wardline`
-  binary that ran `init`. Running it from `target/debug` ties your MCP config to a build directory.
+  binary that ran `init`. `init` warns when that is a `target/debug` build. Re-running `init` from
+  an installed binary (or with `--wardline-bin PATH`) re-points existing entries.
 
 ## How it works
 
@@ -114,9 +123,10 @@ Global flag: `--json`. Every command then prints one JSON document on stdout. Er
 
 | Command | What it does |
 | --- | --- |
-| `wardline init [--config P]... [--home D] [--server N]... [--allow-tools S=T,T]... [--non-interactive] [--dry-run] [--listen A] [--spool-listen A] [--ttl S]` | Detect configs, create keys + policy, mint the agent UCAN, wrap stdio servers. Idempotent. Without `--non-interactive` on a TTY it shows the plan and asks first. |
+| `wardline init [--config P]... [--home D] [--server N]... [--allow-tools S=T,T]... [--non-interactive] [--dry-run] [--listen A] [--spool-listen A] [--ttl S] [--wardline-bin P]` | Detect configs, create keys + policy, mint the agent UCAN, wrap stdio servers. Idempotent. Without `--non-interactive` on a TTY it shows the plan and asks first. |
+| `wardline uninit [--config P]... [--home D] [--server N]... [--non-interactive] [--dry-run]` | Restore wrapped entries to their original command, args, env and cwd (from `wardline.toml`), keeping other edits made to the client config since `init`. Backs up first. Finds configs by auto-detection plus each server's recorded `source`. |
 | `wardline up [--home D]` | Run proxy + spooler. Re-mints the agent UCAN when policy, expiry or epoch require it; persists revocations to `crl.json`. |
-| `wardline doctor [--home D]` | Check config, key file modes, UCAN chain/expiry/epoch, policy sync, proxy health, SSRF guard, CRL watchdog, spool and server commands. Exits 1 on any failure. |
+| `wardline doctor [--home D]` | Check config, key file modes, UCAN chain/expiry/epoch, policy sync, proxy health, SSRF guard, CRL watchdog, spool, and each server's command and settings. Exits 1 on any failure. |
 | `wardline audit export [--format json\|jsonl\|csv] [--since T] [--session S] [--decision allow\|deny] [--output F] [--spool-dir D]` | Verified provenance report. `--since` takes unix seconds, `YYYY-MM-DD` or RFC 3339. Exits 1 if any record fails verification. |
 | `wardline mcp-stdio --home D --server ID` | Stdio bridge used by rewritten client entries. Handles the MCP lifecycle locally and refuses non-tool methods with `-32601`. |
 | `wardline mcp-call --home D --server ID --method tools/list\|tools/call [--tool T] [--args JSON]` | One-shot signed call. |
@@ -167,7 +177,19 @@ command = "npx"
 args = ["-y", "@modelcontextprotocol/server-github"]
 env = { GITHUB_TOKEN = "..." }     # moved here from the client config (file is 0600)
 tools = ["search_issues", "get_issue"]   # ["*"] = every tool
+
+[servers.browser]                  # optional per-server settings
+command = "npx"
+args = ["-y", "some-browser-mcp"]
+tools = ["*"]
+timeout_secs = 300                 # default 60, max 3600
+max_concurrency = 2                # parallel server processes; default 1, max 16
+allow_arg_hosts = ["localhost:3000", "127.0.0.1"]  # exact host[:port] the tool args may target
+# inspect_tool_args = false        # or turn the argument guard off for this server only
 ```
+
+`doctor` and `up` reject malformed settings. `GET /health` reports the guard, exceptions, timeout
+and pool size in force for each server under `mcp_server_details`.
 
 When `crl_sync_url` is set, `up` polls the feed and applies only root-signed revocations and
 verified epoch updates. The sync watermark advances only after a successful fetch, so an

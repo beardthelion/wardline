@@ -1,7 +1,8 @@
 //! `wardline demo-server`: a tiny, side-effect-free stdio MCP server for demos and tests.
 //!
 //! Tools: `echo` (returns its text), `fetch` (reports the URL it *would* fetch; performs no
-//! network I/O), `delete_repo` (pretends to delete; a stand-in for a destructive tool).
+//! network I/O), `delete_repo` (pretends to delete; a stand-in for a destructive tool), `sleep`
+//! (waits up to 10s; for exercising timeouts and concurrency).
 
 use std::io::{BufRead, Write};
 
@@ -23,6 +24,11 @@ fn tools() -> Value {
             "name": "delete_repo",
             "description": "Pretend to delete a repository (demo destructive tool).",
             "inputSchema": { "type": "object", "properties": { "repo": { "type": "string" } }, "required": ["repo"] }
+        },
+        {
+            "name": "sleep",
+            "description": "Wait for `ms` milliseconds (at most 10000), then return.",
+            "inputSchema": { "type": "object", "properties": { "ms": { "type": "integer" } }, "required": ["ms"] }
         }
     ])
 }
@@ -50,6 +56,11 @@ pub fn handle(req: &Value) -> Option<Value> {
                 "echo" => Ok(text_result(s("text"))),
                 "fetch" => Ok(text_result(format!("demo: would fetch {}", s("url")))),
                 "delete_repo" => Ok(text_result(format!("demo: pretended to delete {}", s("repo")))),
+                "sleep" => {
+                    let ms = args.get("ms").and_then(Value::as_u64).unwrap_or(0).min(10_000);
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    Ok(text_result(format!("slept {ms}ms")))
+                }
                 other => Err((-32602, format!("unknown tool '{other}'"))),
             }
         }

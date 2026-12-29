@@ -48,6 +48,18 @@ pub struct InitArgs {
     /// (repeatable). Servers without this flag get every tool (`["*"]`)
     #[arg(long, value_name = "SERVER=TOOL,TOOL")]
     pub allow_tools: Vec<String>,
+    /// `wardline` binary that rewritten entries run (default: this binary). Entries already
+    /// wrapped for this home are re-pointed at it
+    #[arg(long, value_name = "PATH")]
+    pub wardline_bin: Option<PathBuf>,
+}
+
+/// True for binaries inside a cargo build directory (`.../target/debug/wardline`), which
+/// `cargo clean` or a rebuild can remove or replace.
+pub fn is_build_artifact(bin: &Path) -> bool {
+    let parts: Vec<&str> = bin.iter().filter_map(|c| c.to_str()).collect();
+    parts.windows(2).any(|w| w[0] == "target" && matches!(w[1], "debug" | "release"))
+        || parts.windows(3).any(|w| w[0] == "target" && matches!(w[2], "debug" | "release"))
 }
 
 fn parse_allow_tools(specs: &[String]) -> Result<BTreeMap<String, Vec<String>>, String> {
@@ -163,18 +175,18 @@ pub fn sanitize_id(name: &str) -> String {
     }
 }
 
-fn is_wrapped(entry: &OJson) -> bool {
+pub(crate) fn is_wrapped(entry: &OJson) -> bool {
     let cmd = entry.get("command").and_then(OJson::as_str).unwrap_or("");
     let base = Path::new(cmd).file_stem().and_then(|n| n.to_str()).unwrap_or("");
     let args = entry.get("args").and_then(OJson::str_array).unwrap_or_default();
     base.starts_with("wardline") && args.first().map(String::as_str) == Some("mcp-stdio")
 }
 
-fn scope_map<'a>(doc: &'a OJson, scope: &[String]) -> Option<&'a OJson> {
+pub(crate) fn scope_map<'a>(doc: &'a OJson, scope: &[String]) -> Option<&'a OJson> {
     scope.iter().try_fold(doc, |node, key| node.get(key))
 }
 
-fn scope_map_mut<'a>(doc: &'a mut OJson, scope: &[String]) -> Option<&'a mut OJson> {
+pub(crate) fn scope_map_mut<'a>(doc: &'a mut OJson, scope: &[String]) -> Option<&'a mut OJson> {
     let mut node = doc;
     for key in scope {
         node = node.get_mut(key)?;
@@ -183,7 +195,7 @@ fn scope_map_mut<'a>(doc: &'a mut OJson, scope: &[String]) -> Option<&'a mut OJs
 }
 
 /// Replace every server env value with a placeholder so diffs and plans never print secrets.
-fn redact(doc: &OJson, scopes: &[Vec<String>]) -> OJson {
+pub(crate) fn redact(doc: &OJson, scopes: &[Vec<String>]) -> OJson {
     let mut copy = doc.clone();
     for scope in scopes {
         if let Some(OJson::Object(entries)) = scope_map_mut(&mut copy, scope) {
@@ -288,7 +300,7 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 /// Atomically replace a file, keeping the original's permissions.
-fn replace_preserving_mode(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn replace_preserving_mode(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let perms = std::fs::metadata(path).map(|m| m.permissions()).ok();
     let tmp = path.with_extension("wardline-tmp");
     std::fs::write(&tmp, bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
@@ -300,7 +312,7 @@ fn replace_preserving_mode(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 /// `<file>.bak`, or `<file>.<unix-ts>.bak` when a backup already exists (never clobber the
 /// pristine original with an already-wrapped copy).
-fn backup_path(path: &Path) -> PathBuf {
+pub(crate) fn backup_path(path: &Path) -> PathBuf {
     let first = PathBuf::from(format!("{}.bak", path.display()));
     if !first.exists() {
         return first;
@@ -308,7 +320,7 @@ fn backup_path(path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.{}.bak", path.display(), now_secs()))
 }
 
-fn absolute(p: &Path) -> PathBuf {
+pub(crate) fn absolute(p: &Path) -> PathBuf {
     if p.is_absolute() {
         p.to_path_buf()
     } else {
@@ -336,7 +348,27 @@ pub fn cmd_init(args: InitArgs) -> Result<CmdOutput, CmdError> {
     let cwd = std::env::current_dir().map_err(|e| format!("cannot read cwd: {e}"))?;
     let home = absolute(&args.home.clone().unwrap_or_else(default_home));
     let config_path = home.join(CONFIG_FILE);
-    let wardline_bin = std::env::current_exe().map_err(|e| format!("cannot locate wardline binary: {e}"))?;
+    let explicit_bin = args.wardline_bin.is_some();
+    let wardline_bin = match &args.wardline_bin {
+        Some(p) => {
+            let p = absolute(p);
+            if !p.is_file() {
+                return Err(format!("--wardline-bin {} does not exist", p.display()).into());
+            }
+            p
+        }
+        None => std::env::current_exe().map_err(|e| format!("cannot locate wardline binary: {e}"))?,
+    };
+    let mut warnings: Vec<String> = Vec::new();
+    let build_artifact = is_build_artifact(&wardline_bin);
+    if build_artifact {
+        warnings.push(format!(
+            "{} is a cargo build artifact; rewritten entries will break after `cargo clean`. Install wardline (cargo install or a release binary) and re-run init, or pass --wardline-bin",
+            wardline_bin.display()
+        ));
+    }
+    // re-point existing entries only at a stable binary (or one named explicitly)
+    let rebind = explicit_bin || !build_artifact;
 
     // 1. existing or fresh configuration
     let existing = config_path.is_file();
@@ -405,9 +437,24 @@ pub fn cmd_init(args: InitArgs) -> Result<CmdOutput, CmdError> {
                 let mut record = json!({ "name": name, "scope": scope.join(".") });
                 if is_wrapped(entry) {
                     record["action"] = json!("already_wrapped");
-                    let args = entry.get("args").and_then(OJson::str_array).unwrap_or_default();
-                    if let Some(pos) = args.iter().position(|a| a == "--server") {
-                        record["server_id"] = json!(args.get(pos + 1));
+                    let wargs = entry.get("args").and_then(OJson::str_array).unwrap_or_default();
+                    if let Some(pos) = wargs.iter().position(|a| a == "--server") {
+                        record["server_id"] = json!(wargs.get(pos + 1));
+                    }
+                    let entry_home = wargs.iter().position(|a| a == "--home").and_then(|i| wargs.get(i + 1)).map(PathBuf::from);
+                    let current = entry.get("command").and_then(OJson::as_str).unwrap_or("");
+                    let ours = entry_home.map(|h| absolute(&h) == home).unwrap_or(false);
+                    if ours && rebind && Path::new(current) != wardline_bin {
+                        let mut updated = entry.clone();
+                        updated.set("command", OJson::String(wardline_bin.display().to_string()));
+                        if let Some(OJson::Object(target)) = scope_map_mut(&mut new_doc, scope) {
+                            if let Some(slot) = target.iter_mut().find(|(k, _)| k == name) {
+                                slot.1 = updated;
+                            }
+                        }
+                        changed = true;
+                        record["action"] = json!("update_binary");
+                        record["reason"] = json!(format!("{current} -> {}", wardline_bin.display()));
                     }
                     plan.servers.push(record);
                     continue;
@@ -455,6 +502,7 @@ pub fn cmd_init(args: InitArgs) -> Result<CmdOutput, CmdError> {
                     cwd: cwd_for_server,
                     tools: vec!["*".into()],
                     source: d.path.display().to_string(),
+                    ..Default::default()
                 };
                 // stable id: reuse an identical definition, otherwise suffix on collision
                 let base = sanitize_id(name);
@@ -463,7 +511,8 @@ pub fn cmd_init(args: InitArgs) -> Result<CmdOutput, CmdError> {
                 let mut n = 2;
                 while let Some(existing) = cfg.servers.get(&id) {
                     if same(existing, &server) {
-                        server.tools = existing.tools.clone();
+                        // keep every operator edit (tools, timeouts, guard exceptions)
+                        server = existing.clone();
                         break;
                     }
                     id = format!("{base}-{n}");
@@ -541,7 +590,7 @@ pub fn cmd_init(args: InitArgs) -> Result<CmdOutput, CmdError> {
     let wrapped_ids: Vec<String> = plans
         .iter()
         .flat_map(|p| p.servers.iter())
-        .filter(|s| s["action"] == "wrap" || s["action"] == "already_wrapped")
+        .filter(|s| matches!(s["action"].as_str(), Some("wrap" | "already_wrapped" | "update_binary")))
         .filter_map(|s| s["server_id"].as_str().map(str::to_string))
         .collect();
 
@@ -652,9 +701,14 @@ pub fn cmd_init(args: InitArgs) -> Result<CmdOutput, CmdError> {
         "proxy_url": cfg.proxy_url(),
         "configs": configs_json,
         "wrapped_servers": wrapped_ids,
+        "wardline_bin": wardline_bin.display().to_string(),
+        "warnings": warnings,
         "next_steps": next_steps,
     });
 
+    for w in &warnings {
+        human.push_str(&format!("\nwarning: {w}\n"));
+    }
     if args.dry_run {
         human.push_str("\ndry run: nothing written\n");
     } else {
@@ -691,6 +745,14 @@ mod tests {
         assert!(d.contains("-c\n+X\n"));
         assert!(d.contains(" b\n") && d.contains(" d\n"));
         assert!(line_diff("f", a, a).is_empty());
+    }
+
+    #[test]
+    fn build_artifacts() {
+        assert!(is_build_artifact(Path::new("/src/wardline/target/debug/wardline")));
+        assert!(is_build_artifact(Path::new("/src/wardline/target/x86_64-unknown-linux-gnu/release/wardline")));
+        assert!(!is_build_artifact(Path::new("/home/u/.cargo/bin/wardline")));
+        assert!(!is_build_artifact(Path::new("/usr/local/bin/wardline")));
     }
 
     #[test]

@@ -121,13 +121,19 @@ smuggles a different host past string-matching validators (`net://http/example.c
   and resolves again, so a hostname that rebinds between the gateway's check and the server's
   fetch can slip through. IP literals and plainly internal hostnames are reliably blocked. For
   untrusted fetches, prefer routing egress through `net://` capabilities, which pin the socket.
+  Per-server exceptions (`allow_arg_hosts`) match the URL's literal host and optional port
+  after normalization, never its resolved address. Allowing `localhost:3000` therefore does not
+  allow a public hostname that resolves to 127.0.0.1, or another port on localhost. An exception
+  is an operator decision that the server may be pointed at that service by any prompt.
 - Stdio upstream responses are read with a hard per-message byte ceiling (`max_resp_kb`) and a
-  60s timeout; an upstream that overflows, stalls or desynchronizes is killed and respawned.
+  per-server timeout (`timeout_secs`, default 60s, max 3600s); an upstream that overflows, stalls
+  or desynchronizes is killed and respawned.
 
 Tests: `ssrf_blocks_private_and_loopback_targets`, `net_userinfo_smuggling_rejected`,
 `net_post_private_ip_and_smuggling_rejected`, `net_post_happy_path_forwards_and_decodes`,
-`read_bounded_enforces_ceiling` and `tool_arg_guard` (ssrf unit tests), `gateway_end_to_end`
-(metadata-endpoint call blocked through a real MCP session).
+`read_bounded_enforces_ceiling`, `tool_arg_guard`, `tool_arg_guard_exceptions` and
+`arg_host_parsing` (ssrf unit tests), `gateway_end_to_end` (metadata-endpoint call blocked
+through a real MCP session) and `server_limits_and_uninit` (exceptions, timeouts, pool).
 
 ### Token theft, replay, and staleness
 
@@ -191,7 +197,8 @@ detected by `audit export`).
   the loopback gateway can grow the spool. Disk quotas and rate limiting are not implemented.
 - Remote MCP transports (`url`, `http`, `sse` entries) are not wrapped by `init`. The `/mcp`
   HTTP upstream speaks plain JSON-RPC POST without MCP session management.
-- Each stdio upstream handles one call at a time. Concurrent calls to the same server queue.
+- Each stdio server process handles one call at a time. `max_concurrency` runs up to 16
+  processes per server; calls beyond that queue.
 - `control_plane.policy_url` is reserved. The OSS gateway does not fetch remote policy.
 - `max_resp_kb` protects the proxy's memory, not the worker's: a worker that ignores the
   `truncated` flag can still misuse partial upstream data.

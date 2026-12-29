@@ -335,6 +335,53 @@ pub async fn check_arg_url(raw: &str) -> Result<(), SsrfError> {
     Ok(())
 }
 
+/// An operator-approved exception to the tool-argument guard: a host (as written in the URL,
+/// after WHATWG normalization) and optionally one port. Matching is literal on the URL's host,
+/// never on what it resolves to, so allowing `localhost` does not allow `evil.example` that
+/// happens to resolve to 127.0.0.1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArgHost {
+    /// normalized host as `url::Url::host_str` renders it (IPv6 in brackets)
+    pub host: String,
+    /// `None` = any port
+    pub port: Option<u16>,
+}
+
+impl ArgHost {
+    /// Parse `host`, `host:port`, `1.2.3.4`, `[::1]` or `[::1]:8080`.
+    pub fn parse(entry: &str) -> Result<Self, String> {
+        let entry = entry.trim();
+        if entry.is_empty() || entry.contains(['/', '@', '?', '#', '*', ' ']) {
+            return Err(format!("'{entry}' is not a host or host:port (no schemes, paths or wildcards)"));
+        }
+        let (host_part, port) = match entry.rsplit_once(':') {
+            Some((h, p)) if !h.is_empty() && !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && (!h.contains(':') || h.ends_with(']')) => {
+                let port: u16 = p.parse().map_err(|_| format!("'{entry}': port out of range"))?;
+                (h, Some(port))
+            }
+            _ => (entry, None),
+        };
+        let parsed = url::Url::parse(&format!("http://{host_part}/"))
+            .map_err(|e| format!("'{entry}' is not a valid host ({e}); bracket IPv6 addresses like [::1]"))?;
+        let host = parsed.host_str().ok_or_else(|| format!("'{entry}' has no host"))?.to_string();
+        Ok(Self { host, port })
+    }
+
+    fn matches(&self, url: &url::Url) -> bool {
+        url.host_str() == Some(self.host.as_str())
+            && self.port.is_none_or(|p| url.port_or_known_default() == Some(p))
+    }
+}
+
+impl std::fmt::Display for ArgHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.port {
+            Some(p) => write!(f, "{}:{p}", self.host),
+            None => f.write_str(&self.host),
+        }
+    }
+}
+
 /// Defense-in-depth egress guard for MCP tool calls: reject a call whose arguments reference a
 /// loopback, private, link-local (cloud metadata), CGNAT or otherwise non-public address.
 ///
@@ -342,6 +389,12 @@ pub async fn check_arg_url(raw: &str) -> Result<(), SsrfError> {
 /// pre-flight filter against prompt-injected SSRF, not a substitute for the `net://` egress
 /// proxy, which does pin.
 pub async fn scan_tool_args(args: &serde_json::Value) -> Result<(), SsrfError> {
+    scan_tool_args_with(args, &[]).await
+}
+
+/// [`scan_tool_args`] with per-server exceptions: URLs whose literal host (and port, when the
+/// exception names one) match an [`ArgHost`] are not checked.
+pub async fn scan_tool_args_with(args: &serde_json::Value, allow: &[ArgHost]) -> Result<(), SsrfError> {
     let mut urls = Vec::new();
     extract_arg_urls(args, &mut urls);
     if urls.len() > MAX_ARG_URLS {
@@ -351,6 +404,13 @@ pub async fn scan_tool_args(args: &serde_json::Value) -> Result<(), SsrfError> {
         )));
     }
     for u in &urls {
+        if !allow.is_empty() {
+            if let Ok(parsed) = url::Url::parse(u) {
+                if allow.iter().any(|a| a.matches(&parsed)) {
+                    continue;
+                }
+            }
+        }
         check_arg_url(u).await?;
     }
     Ok(())
@@ -442,5 +502,48 @@ mod tests {
         }
         let many: Vec<String> = (0..=MAX_ARG_URLS).map(|i| format!("https://93.184.215.14/{i}")).collect();
         assert!(scan_tool_args(&json!({"urls": many})).await.is_err());
+    }
+
+    #[test]
+    fn arg_host_parsing() {
+        let ok = [
+            ("localhost", "localhost", None),
+            ("LocalHost:3000", "localhost", Some(3000)),
+            ("127.0.0.1", "127.0.0.1", None),
+            ("127.0.0.1:80", "127.0.0.1", Some(80)),
+            ("[::1]", "[::1]", None),
+            ("[::1]:8080", "[::1]", Some(8080)),
+            ("2130706433", "127.0.0.1", None),
+        ];
+        for (input, host, port) in ok {
+            let h = ArgHost::parse(input).unwrap_or_else(|e| panic!("{input}: {e}"));
+            assert_eq!((h.host.as_str(), h.port), (host, port), "{input}");
+        }
+        for bad in ["", "http://localhost", "localhost/x", "*.local", "user@host", "::1", "host:99999"] {
+            assert!(ArgHost::parse(bad).is_err(), "{bad} should be rejected");
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_arg_guard_exceptions() {
+        use serde_json::json;
+        let allow = vec![ArgHost::parse("localhost:3000").unwrap(), ArgHost::parse("127.0.0.1").unwrap()];
+        // allowed: exact host (+port)
+        for args in [
+            json!({"url": "http://localhost:3000/app"}),
+            json!({"url": "http://127.0.0.1:9/"}),
+            json!({"url": "http://2130706433/"}), // same address as 127.0.0.1 after normalization
+        ] {
+            assert!(scan_tool_args_with(&args, &allow).await.is_ok(), "should allow {args}");
+        }
+        // still blocked: other port, other host, metadata, and mixed calls
+        for args in [
+            json!({"url": "http://localhost:8080/"}),
+            json!({"url": "http://169.254.169.254/"}),
+            json!({"url": "http://[::1]:3000/"}),
+            json!({"a": "http://localhost:3000/", "b": "http://10.0.0.1/"}),
+        ] {
+            assert!(scan_tool_args_with(&args, &allow).await.is_err(), "should block {args}");
+        }
     }
 }

@@ -2,12 +2,15 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use wardline_core::attenuation::Capability;
-use wardline_proxy::upstream::StdioServerConfig;
+use wardline_proxy::ssrf::ArgHost;
+use wardline_proxy::upstream::{StdioLimits, StdioServerConfig, MAX_CONCURRENCY, MAX_TIMEOUT_SECS};
+use wardline_proxy::ArgGuardPolicy;
 
 pub const CONFIG_FILE: &str = "wardline.toml";
 pub const DEFAULT_PROXY_LISTEN: &str = "127.0.0.1:8787";
@@ -158,9 +161,21 @@ pub struct ServerConfig {
     /// Tool allowlist. `["*"]` grants every tool the server exposes.
     #[serde(default = "all_tools")]
     pub tools: Vec<String>,
-    /// Client config this entry was imported from (informational).
+    /// Client config this entry was imported from (informational; used by `wardline uninit`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
+    /// Per-call timeout in seconds (default 60, max 3600).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    /// Server processes run in parallel (default 1, max 16). Calls beyond this queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<usize>,
+    /// Override `[egress] inspect_tool_args` for this server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspect_tool_args: Option<bool>,
+    /// Non-public hosts this server's tool arguments may reference, e.g. ["localhost:3000"].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_arg_hosts: Vec<String>,
 }
 
 fn all_tools() -> Vec<String> {
@@ -175,6 +190,47 @@ impl ServerConfig {
             env: self.env.clone(),
             cwd: self.cwd.as_ref().map(PathBuf::from),
         }
+    }
+
+    pub fn stdio_limits(&self) -> StdioLimits {
+        let d = StdioLimits::default();
+        StdioLimits {
+            timeout: self.timeout_secs.map(Duration::from_secs).unwrap_or(d.timeout),
+            max_concurrency: self.max_concurrency.unwrap_or(d.max_concurrency),
+        }
+    }
+
+    /// Check the per-server settings, returning a human-readable problem.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(t) = self.timeout_secs {
+            if t == 0 || t > MAX_TIMEOUT_SECS {
+                return Err(format!("timeout_secs = {t} must be between 1 and {MAX_TIMEOUT_SECS}"));
+            }
+        }
+        if let Some(n) = self.max_concurrency {
+            if n == 0 || n > MAX_CONCURRENCY {
+                return Err(format!("max_concurrency = {n} must be between 1 and {MAX_CONCURRENCY}"));
+            }
+        }
+        self.arg_hosts().map(|_| ())
+    }
+
+    pub fn arg_hosts(&self) -> Result<Vec<ArgHost>, String> {
+        self.allow_arg_hosts
+            .iter()
+            .map(|h| ArgHost::parse(h).map_err(|e| format!("allow_arg_hosts: {e}")))
+            .collect()
+    }
+
+    /// The tool-argument guard for this server, or `None` when it just follows the global switch.
+    pub fn arg_policy(&self, global: bool) -> Result<Option<ArgGuardPolicy>, String> {
+        if self.inspect_tool_args.is_none() && self.allow_arg_hosts.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(ArgGuardPolicy {
+            enabled: self.inspect_tool_args.unwrap_or(global),
+            allow_hosts: self.arg_hosts()?,
+        }))
     }
 }
 
@@ -318,6 +374,9 @@ pub fn render_config(cfg: &WardlineConfig) -> String {
 
     out.push_str("# Wrapped MCP servers. The proxy spawns these; your MCP client talks to `wardline mcp-stdio`.\n");
     out.push_str("# Narrow `tools` to an explicit list (e.g. [\"search\", \"read_file\"]) for least privilege.\n");
+    out.push_str("# Optional per server: timeout_secs = 300, max_concurrency = 2,\n");
+    out.push_str("# allow_arg_hosts = [\"localhost:3000\"] (exact hosts its tool arguments may point at),\n");
+    out.push_str("# inspect_tool_args = false (turn the argument guard off for this server only).\n");
     for (id, s) in &cfg.servers {
         out.push_str(&format!("[servers.{}]\n", toml_key(id)));
         out.push_str(&format!("command = {}\n", toml_str(&s.command)));
@@ -329,6 +388,18 @@ pub fn render_config(cfg: &WardlineConfig) -> String {
             out.push_str(&format!("cwd = {}\n", toml_str(cwd)));
         }
         out.push_str(&format!("tools = {}\n", toml_inline(&s.tools)));
+        if let Some(t) = s.timeout_secs {
+            out.push_str(&format!("timeout_secs = {t}\n"));
+        }
+        if let Some(n) = s.max_concurrency {
+            out.push_str(&format!("max_concurrency = {n}\n"));
+        }
+        if let Some(b) = s.inspect_tool_args {
+            out.push_str(&format!("inspect_tool_args = {b}\n"));
+        }
+        if !s.allow_arg_hosts.is_empty() {
+            out.push_str(&format!("allow_arg_hosts = {}\n", toml_inline(&s.allow_arg_hosts)));
+        }
         if !s.source.is_empty() {
             out.push_str(&format!("source = {}\n", toml_str(&s.source)));
         }

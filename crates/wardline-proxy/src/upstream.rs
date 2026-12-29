@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 /// MCP protocol revision the proxy speaks to stdio upstreams.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -83,18 +83,54 @@ struct StdioChild {
     next_id: u64,
 }
 
-/// A lazily-spawned, serialized connection to a stdio MCP server. Requests are processed one at
-/// a time; if the child dies, times out, or desynchronizes, it is killed and respawned on the
-/// next call.
+/// Per-server limits for a stdio upstream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StdioLimits {
+    /// wall-clock budget for one call (including a cold spawn + initialize)
+    pub timeout: Duration,
+    /// processes run in parallel for this server; calls beyond this queue
+    pub max_concurrency: usize,
+}
+
+impl Default for StdioLimits {
+    fn default() -> Self {
+        Self { timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS), max_concurrency: 1 }
+    }
+}
+
+pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
+pub const MAX_TIMEOUT_SECS: u64 = 3600;
+pub const MAX_CONCURRENCY: usize = 16;
+
+/// Lazily-spawned connections to a stdio MCP server. Each process handles one request at a time;
+/// with `max_concurrency > 1` the proxy runs a small pool of independent processes (so a server
+/// that keeps per-process state sees calls spread across instances). If a child dies, times out,
+/// or desynchronizes, it is killed and respawned on its next call.
 pub struct StdioUpstream {
     pub config: StdioServerConfig,
     pub timeout: Duration,
-    inner: Mutex<Option<StdioChild>>,
+    slots: Vec<Mutex<Option<StdioChild>>>,
+    permits: Semaphore,
 }
 
 impl StdioUpstream {
     pub fn new(config: StdioServerConfig) -> Self {
-        Self { config, timeout: Duration::from_secs(60), inner: Mutex::new(None) }
+        Self::with_limits(config, StdioLimits::default())
+    }
+
+    pub fn with_limits(config: StdioServerConfig, limits: StdioLimits) -> Self {
+        let n = limits.max_concurrency.clamp(1, MAX_CONCURRENCY);
+        let timeout = limits.timeout.clamp(Duration::from_secs(1), Duration::from_secs(MAX_TIMEOUT_SECS));
+        Self {
+            config,
+            timeout,
+            slots: (0..n).map(|_| Mutex::new(None)).collect(),
+            permits: Semaphore::new(n),
+        }
+    }
+
+    pub fn max_concurrency(&self) -> usize {
+        self.slots.len()
     }
 
     async fn spawn(&self, max_bytes: u64) -> Result<StdioChild, UpstreamError> {
@@ -138,7 +174,12 @@ impl StdioUpstream {
 
     /// Forward one JSON-RPC request and return the upstream response with the caller's id.
     pub async fn call(&self, rpc: &Value, max_bytes: u64) -> Result<Value, UpstreamError> {
-        let mut guard = self.inner.lock().await;
+        let _permit = self.permits.acquire().await.map_err(|_| UpstreamError::Io("upstream closed".into()))?;
+        // a permit guarantees a free slot: every other permit holder holds at most one
+        let mut guard = match self.slots.iter().find_map(|s| s.try_lock().ok()) {
+            Some(g) => g,
+            None => self.slots[0].lock().await,
+        };
         let timeout = self.timeout;
         let result = tokio::time::timeout(timeout, async {
             if guard.is_none() {

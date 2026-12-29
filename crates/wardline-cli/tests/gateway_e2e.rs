@@ -27,8 +27,24 @@ fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
+/// An empty HOME so config auto-detection never reads the developer's real client configs.
+fn sandbox_home() -> PathBuf {
+    let dir = std::env::temp_dir().join("wardline-e2e-empty-home");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 fn wardline(args: &[&str], cwd: &Path) -> (bool, String, String) {
-    let out = Command::new(BIN).args(args).current_dir(cwd).output().expect("run wardline");
+    let home = sandbox_home();
+    let out = Command::new(BIN)
+        .args(args)
+        .current_dir(cwd)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("APPDATA", &home)
+        .env_remove("WARDLINE_HOME")
+        .output()
+        .expect("run wardline");
     (out.status.success(), String::from_utf8_lossy(&out.stdout).into(), String::from_utf8_lossy(&out.stderr).into())
 }
 
@@ -298,6 +314,193 @@ fn gateway_end_to_end() {
     assert!(!ok);
     let down: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(down["ok"], false);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn http_get_json(addr: &str, path: &str) -> Value {
+    use std::io::Read;
+    let mut stream = TcpStream::connect(addr).unwrap();
+    write!(stream, "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    serde_json::from_str(body).unwrap_or_else(|e| panic!("bad /health body ({e}): {raw}"))
+}
+
+fn is_cargo_build_dir(bin: &str) -> bool {
+    bin.contains("/target/debug/") || bin.contains("/target/release/")
+}
+
+fn tool_call(id: u64, name: &str, arguments: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}})
+}
+
+fn handshake() -> Vec<Value> {
+    vec![
+        json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"e2e","version":"1"}}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    ]
+}
+
+/// Per-server settings (tool-argument host exceptions, timeout, process pool) and `uninit`.
+#[test]
+fn server_limits_and_uninit() {
+    let root = std::env::temp_dir().join(format!("wardline-e2e-limits-{}", rand::random::<u64>()));
+    let project = root.join("project");
+    let home = root.join("home");
+    std::fs::create_dir_all(&project).unwrap();
+    let proxy_port = free_port();
+    let spool_port = free_port();
+
+    let mcp_json = project.join("mcp.json");
+    let original = json!({
+        "mcpServers": {
+            "demo": { "command": BIN, "args": ["demo-server"], "env": { "DEMO_TOKEN": "s3cret-value" }, "disabled": false },
+            "remote": { "type": "http", "url": "https://mcp.example.com/mcp" }
+        },
+        "editorSetting": { "keep": true }
+    });
+    std::fs::write(&mcp_json, serde_json::to_string_pretty(&original).unwrap()).unwrap();
+    let home_s = home.to_str().unwrap();
+    let cfg_s = mcp_json.to_str().unwrap();
+    let listen = format!("127.0.0.1:{proxy_port}");
+    let spool_listen = format!("127.0.0.1:{spool_port}");
+
+    json_out(
+        &["--json", "init", "--non-interactive", "--config", cfg_s, "--home", home_s, "--listen", &listen, "--spool-listen", &spool_listen],
+        &project,
+    );
+
+    // operator edits: exceptions, a 2s budget, two processes
+    let toml_path = home.join("wardline.toml");
+    let text = std::fs::read_to_string(&toml_path).unwrap();
+    let edited = text.replacen(
+        "tools = [\"*\"]\n",
+        "tools = [\"*\"]\ntimeout_secs = 2\nmax_concurrency = 2\nallow_arg_hosts = [\"localhost:3000\"]\n",
+        1,
+    );
+    assert_ne!(text, edited);
+    std::fs::write(&toml_path, &edited).unwrap();
+
+    // an invalid exception is caught by doctor before the gateway starts
+    std::fs::write(&toml_path, edited.replace("\"localhost:3000\"", "\"http://localhost\"")).unwrap();
+    let (ok, stdout, _) = wardline(&["--json", "doctor", "--home", home_s], &project);
+    assert!(!ok);
+    let bad: Value = serde_json::from_str(&stdout).unwrap();
+    let check = bad["checks"].as_array().unwrap().iter().find(|c| c["name"] == "server.demo").unwrap();
+    assert_eq!(check["status"], "fail", "{check}");
+    std::fs::write(&toml_path, &edited).unwrap();
+
+    // re-running init (which re-renders wardline.toml) keeps the per-server settings
+    json_out(&["--json", "init", "--non-interactive", "--config", cfg_s, "--home", home_s, "--allow-tools", "demo=fetch,sleep"], &project);
+    let rerendered = std::fs::read_to_string(&toml_path).unwrap();
+    for line in ["timeout_secs = 2", "max_concurrency = 2", "allow_arg_hosts = [\"localhost:3000\"]", "tools = [\"fetch\", \"sleep\"]"] {
+        assert!(rerendered.contains(line), "missing `{line}` after re-init:\n{rerendered}");
+    }
+
+    let up = Command::new(BIN)
+        .args(["--json", "up", "--home", home_s])
+        .current_dir(&project)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut up = KillOnDrop(up);
+    let mut ready_line = String::new();
+    BufReader::new(up.0.stdout.take().unwrap()).read_line(&mut ready_line).unwrap();
+    wait_for_port(proxy_port);
+
+    let health = http_get_json(&listen, "/health");
+    assert_eq!(
+        health["mcp_server_details"]["demo"],
+        json!({"transport":"stdio","arg_guard":true,"allow_arg_hosts":["localhost:3000"],"timeout_secs":2,"max_concurrency":2})
+    );
+
+    let rewritten: Value = serde_json::from_str(&std::fs::read_to_string(&mcp_json).unwrap()).unwrap();
+    let entry = rewritten["mcpServers"]["demo"].clone();
+    let mut reqs = handshake();
+    reqs.extend([
+        tool_call(1, "fetch", json!({"url": "http://localhost:3000/app"})),
+        tool_call(2, "fetch", json!({"url": "http://localhost:8080/"})),
+        tool_call(3, "fetch", json!({"url": "http://169.254.169.254/"})),
+        tool_call(4, "sleep", json!({"ms": 3000})),
+        tool_call(5, "sleep", json!({"ms": 10})),
+    ]);
+    let r = mcp_session(&entry, &project, &reqs);
+    assert_eq!(r[1]["result"]["content"][0]["text"], "demo: would fetch http://localhost:3000/app", "{}", r[1]);
+    assert!(r[2]["error"]["message"].as_str().unwrap().contains("egress guard"), "{}", r[2]);
+    assert!(r[3]["error"]["message"].as_str().unwrap().contains("egress guard"), "{}", r[3]);
+    assert!(r[4]["error"]["message"].as_str().unwrap().contains("timed out after 2s"), "{}", r[4]);
+    // the timed-out process was replaced; the next call works
+    assert_eq!(r[5]["result"]["content"][0]["text"], "slept 10ms", "{}", r[5]);
+
+    // two processes: two 1.5s calls overlap instead of queueing (serial would take >= 3s)
+    let started = Instant::now();
+    let handles: Vec<_> = (0..2)
+        .map(|i| {
+            let (entry, project) = (entry.clone(), project.clone());
+            std::thread::spawn(move || {
+                let mut reqs = handshake();
+                reqs.push(tool_call(10 + i, "sleep", json!({"ms": 1500})));
+                mcp_session(&entry, &project, &reqs)
+            })
+        })
+        .collect();
+    for h in handles {
+        let r = h.join().unwrap();
+        assert_eq!(r[1]["result"]["content"][0]["text"], "slept 1500ms", "{}", r[1]);
+    }
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_millis(2700), "calls were serialized: {elapsed:?}");
+    drop(up);
+
+    // --- uninit: dry run shows the plan and writes nothing
+    let before = std::fs::read_to_string(&mcp_json).unwrap();
+    let plan = json_out(&["--json", "uninit", "--non-interactive", "--dry-run", "--home", home_s], &project);
+    assert_eq!(plan["restored"], 1, "{plan}");
+    let diff = plan["configs"].as_array().unwrap().iter().find_map(|c| c["diff"].as_str()).expect("a diff");
+    assert!(diff.contains("+      \"command\""), "{diff}");
+    assert!(!diff.contains("s3cret-value"), "secrets must be redacted from diffs");
+    assert_eq!(std::fs::read_to_string(&mcp_json).unwrap(), before);
+
+    // a later, unrelated edit to the client config survives uninit
+    let mut doc: Value = serde_json::from_str(&before).unwrap();
+    doc["addedLater"] = json!(1);
+    std::fs::write(&mcp_json, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+    // config discovered from the `source` recorded in wardline.toml (no --config needed)
+    let out = json_out(&["--json", "uninit", "--non-interactive", "--home", home_s], &root);
+    assert_eq!(out["restored"], 1, "{out}");
+    assert!(out["configs"][0]["backup"].as_str().is_some());
+    let restored: Value = serde_json::from_str(&std::fs::read_to_string(&mcp_json).unwrap()).unwrap();
+    let mut expected = original.clone();
+    expected["addedLater"] = json!(1);
+    assert_eq!(restored, expected);
+
+    // idempotent; and init re-wraps with the same id
+    let again = json_out(&["--json", "uninit", "--non-interactive", "--home", home_s], &root);
+    assert_eq!(again["restored"], 0);
+    let rewrap = json_out(&["--json", "init", "--non-interactive", "--config", cfg_s, "--home", home_s], &project);
+    assert_eq!(rewrap["wrapped_servers"], json!(["demo"]));
+    assert!(std::fs::read_to_string(&toml_path).unwrap().contains("timeout_secs = 2"));
+    if is_cargo_build_dir(BIN) {
+        assert!(rewrap["warnings"][0].as_str().unwrap().contains("build artifact"), "{rewrap}");
+    }
+
+    // moving to an installed binary re-points already-wrapped entries in place
+    let installed = root.join("bin").join("wardline");
+    std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    std::fs::copy(BIN, &installed).unwrap();
+    let moved = json_out(
+        &["--json", "init", "--non-interactive", "--config", cfg_s, "--home", home_s, "--wardline-bin", installed.to_str().unwrap()],
+        &project,
+    );
+    assert_eq!(moved["configs"][0]["servers"][0]["action"], "update_binary", "{moved}");
+    assert_eq!(moved["warnings"], json!([]));
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(&mcp_json).unwrap()).unwrap();
+    assert_eq!(doc["mcpServers"]["demo"]["command"], installed.to_str().unwrap());
+    assert_eq!(doc["mcpServers"]["demo"]["args"][0], "mcp-stdio");
 
     let _ = std::fs::remove_dir_all(&root);
 }

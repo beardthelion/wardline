@@ -117,7 +117,11 @@ pub async fn cmd_up(args: UpArgs, json_mode: bool) -> Result<(), CmdError> {
     state.store.restore(&crl::load_snapshot(&crl_path)?);
     state.crl_persist_path = Some(crl_path);
     for (id, server) in &cfg.servers {
-        state = state.with_stdio_server(id, server.stdio_config());
+        server.validate().map_err(|e| format!("[servers.{id}] {e}"))?;
+        state = state.with_stdio_server_limits(id, server.stdio_config(), server.stdio_limits());
+        if let Some(policy) = server.arg_policy(cfg.egress.inspect_tool_args)? {
+            state = state.with_arg_policy(id, policy);
+        }
     }
     let source = if cfg.control_plane.crl_sync_url.is_empty() {
         CrlSource::Local

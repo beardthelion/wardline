@@ -29,7 +29,7 @@ use wardline_core::{capability_granted, find_granting_capability, WardlineError}
 use wardline_core::UcanToken;
 
 use receipt::{ReceiptEmitter, SessionTracker, ToolReceipt, DECISION_ALLOW, DECISION_DENY};
-use upstream::{McpUpstream, StdioServerConfig, StdioUpstream};
+use upstream::{McpUpstream, StdioLimits, StdioServerConfig, StdioUpstream};
 
 pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).expect("system clock before epoch").as_secs()
@@ -52,6 +52,8 @@ pub struct AppState {
     pub net_allow_private: bool,
     /// reject MCP tool calls whose arguments reference non-public addresses (on by default)
     pub mcp_arg_guard: bool,
+    /// per-server overrides of the tool-argument guard (absent = use `mcp_arg_guard`, no exceptions)
+    pub mcp_arg_policy: std::collections::HashMap<String, ArgGuardPolicy>,
     /// where revocations / epoch watermarks are persisted (None = memory only)
     pub crl_persist_path: Option<std::path::PathBuf>,
     /// human-readable CRL source reported by /health ("local" or the control plane URL)
@@ -72,6 +74,7 @@ impl AppState {
             mcp_allow_private: false,
             net_allow_private: false,
             mcp_arg_guard: true,
+            mcp_arg_policy: std::collections::HashMap::new(),
             crl_persist_path: None,
             crl_source: "local".to_string(),
         }
@@ -87,10 +90,51 @@ impl AppState {
     }
 
     /// Register a stdio upstream the proxy spawns and owns.
-    pub fn with_stdio_server(mut self, id: &str, config: StdioServerConfig) -> Self {
-        self.mcp_servers.insert(id.to_string(), McpUpstream::Stdio(Box::new(StdioUpstream::new(config))));
+    pub fn with_stdio_server(self, id: &str, config: StdioServerConfig) -> Self {
+        self.with_stdio_server_limits(id, config, StdioLimits::default())
+    }
+
+    /// Register a stdio upstream with a per-server timeout and process pool size.
+    pub fn with_stdio_server_limits(mut self, id: &str, config: StdioServerConfig, limits: StdioLimits) -> Self {
+        self.mcp_servers
+            .insert(id.to_string(), McpUpstream::Stdio(Box::new(StdioUpstream::with_limits(config, limits))));
         self
     }
+
+    /// Override the tool-argument guard for one server.
+    pub fn with_arg_policy(mut self, id: &str, policy: ArgGuardPolicy) -> Self {
+        self.mcp_arg_policy.insert(id.to_string(), policy);
+        self
+    }
+
+    /// The tool-argument guard in force for `server`: (enabled, exceptions).
+    pub fn arg_guard_for(&self, server: &str) -> (bool, &[ssrf::ArgHost]) {
+        match self.mcp_arg_policy.get(server) {
+            Some(p) => (p.enabled, &p.allow_hosts),
+            None => (self.mcp_arg_guard, &[]),
+        }
+    }
+}
+
+/// Per-server tool-argument guard settings.
+#[derive(Debug, Clone, Default)]
+pub struct ArgGuardPolicy {
+    pub enabled: bool,
+    /// hosts this server's tools may reference even though they are non-public
+    pub allow_hosts: Vec<ssrf::ArgHost>,
+}
+
+/// Per-server view reported by `/health`.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct ServerHealth {
+    pub transport: String,
+    pub arg_guard: bool,
+    #[serde(default)]
+    pub allow_arg_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<usize>,
 }
 
 fn err_response(status: StatusCode, err: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
@@ -154,6 +198,9 @@ pub struct HealthResponse {
     /// true when MCP tool arguments are scanned for non-public URLs
     pub mcp_arg_guard: bool,
     pub mcp_servers: Vec<String>,
+    /// per-server transport, guard and limits
+    #[serde(default)]
+    pub mcp_server_details: std::collections::BTreeMap<String, ServerHealth>,
     pub crl_source: String,
     pub crl_stale_after_secs: u64,
 }
@@ -185,6 +232,28 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
             ids.sort();
             ids
         },
+        mcp_server_details: state
+            .mcp_servers
+            .iter()
+            .map(|(id, up)| {
+                let (arg_guard, allow) = state.arg_guard_for(id);
+                let (timeout_secs, max_concurrency) = match up {
+                    McpUpstream::Stdio(s) => (Some(s.timeout.as_secs()), Some(s.max_concurrency())),
+                    McpUpstream::Http(_) => (None, None),
+                };
+                let health = ServerHealth {
+                    transport: match up {
+                        McpUpstream::Stdio(_) => "stdio".into(),
+                        McpUpstream::Http(_) => "http".into(),
+                    },
+                    arg_guard,
+                    allow_arg_hosts: allow.iter().map(|h| h.to_string()).collect(),
+                    timeout_secs,
+                    max_concurrency,
+                };
+                (id.clone(), health)
+            })
+            .collect(),
         crl_source: state.crl_source.clone(),
         crl_stale_after_secs: 120,
     })
@@ -727,9 +796,10 @@ async fn mcp_enforce_and_forward(
     )?;
 
     // defense-in-depth: block tool calls that point the upstream at internal addresses
-    if can == "mcp/call" && state.mcp_arg_guard {
+    let (arg_guard, arg_allow) = state.arg_guard_for(&req.server);
+    if can == "mcp/call" && arg_guard {
         let args = rpc_params.get("arguments").cloned().unwrap_or(Value::Null);
-        ssrf::scan_tool_args(&args).await.map_err(|e| {
+        ssrf::scan_tool_args_with(&args, arg_allow).await.map_err(|e| {
             err_response(StatusCode::FORBIDDEN, format!("egress guard: tool arguments rejected: {e}"))
         })?;
     }

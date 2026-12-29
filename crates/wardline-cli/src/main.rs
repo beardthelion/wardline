@@ -7,6 +7,7 @@ mod demo_server;
 mod doctor;
 mod init;
 mod ojson;
+mod uninit;
 mod up;
 
 use std::path::PathBuf;
@@ -93,6 +94,8 @@ struct MintArgs {
 enum Command {
     /// Detect MCP client configs, create identity + least-privilege policy, and wrap servers
     Init(init::InitArgs),
+    /// Restore wrapped MCP client entries to their original commands (keeps keys and wardline.toml)
+    Uninit(uninit::UninitArgs),
     /// Run the gateway (proxy + provenance spooler) from wardline.toml
     Up(up::UpArgs),
     /// Check config, keys, delegation, gateway health, CRL watchdog and spool
@@ -753,6 +756,7 @@ async fn main() -> ExitCode {
     let json_mode = cli.json;
     let result: CmdResult = match cli.command {
         Command::Init(args) => init::cmd_init(args),
+        Command::Uninit(args) => uninit::cmd_uninit(args),
         Command::Up(args) => up::cmd_up(args, json_mode).await.map(|()| CmdOutput { json: Value::Null, human: String::new() }),
         Command::Doctor(args) => doctor::cmd_doctor(args).await,
         Command::Audit { command } => audit::cmd_audit(command),

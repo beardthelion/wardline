@@ -6,11 +6,13 @@ wardline wraps existing stdio MCP servers in Claude Code, Claude Desktop, Cursor
 
 ## Install (no interaction)
 
+Prebuilt archives for Linux and macOS (x86_64, aarch64) with SHA256SUMS: https://github.com/beardthelion/wardline/releases. Or build from source (needs a recent stable Rust toolchain):
+
 ```sh
 cargo install --git https://github.com/beardthelion/wardline wardline-cli --locked
 ```
 
-Requires a recent stable Rust toolchain and installs one binary, `wardline`.
+Either way you get one binary, `wardline`. Run `init` from the installed binary: rewritten client entries point at whichever binary ran it (`init` warns about `target/debug` builds; `--wardline-bin PATH` overrides).
 
 ## Quickstart for agents
 
@@ -29,19 +31,21 @@ Point at a specific config: `--config ./mcp.json` (repeatable). Choose state dir
 
 - `--json` is a global flag. Every subcommand then prints exactly one JSON document on stdout, except `up` (one ready line, then nothing) and `mcp-stdio` / `demo-server` (stdout is the JSON-RPC protocol). `audit export` prints the report in the chosen `--format`.
 - Errors in `--json` mode print `{"ok": false, "error": "<message>", ...}` on stdout. Exit codes: 1 = command failed, 2 = bad arguments.
-- Nothing destructive: `init` backs up each config it changes to `<file>.bak` (or `<file>.<unix-ts>.bak` if one exists). It only rewrites stdio server entries and keeps every other key and their order. Re-running `init` is idempotent.
+- Nothing destructive: `init` and `uninit` back up each config they change to `<file>.bak` (or `<file>.<unix-ts>.bak` if one exists). They only rewrite stdio server entries and keep every other key and their order. Re-running either is idempotent.
+- Undo: `wardline --json uninit --non-interactive` restores wrapped entries from `wardline.toml` (keys and policy are kept, so a later `init` re-wraps with the same ids).
 
 ## Subcommands
 
 | Command | Purpose | Key flags |
 | --- | --- | --- |
-| `init` | detect configs, create keys + `wardline.toml`, mint agent UCAN, wrap servers | `--config`, `--home`, `--server`, `--allow-tools S=T,T`, `--non-interactive`, `--dry-run`, `--listen`, `--spool-listen`, `--ttl` |
+| `init` | detect configs, create keys + `wardline.toml`, mint agent UCAN, wrap servers | `--config`, `--home`, `--server`, `--allow-tools S=T,T`, `--non-interactive`, `--dry-run`, `--listen`, `--spool-listen`, `--ttl`, `--wardline-bin` |
+| `uninit` | restore wrapped client entries to their original commands | `--config`, `--home`, `--server`, `--non-interactive`, `--dry-run` |
 | `up` | run proxy + provenance spooler from `wardline.toml`; re-mints the agent UCAN when policy, expiry or epoch require | `--home` |
 | `doctor` | health checks: config, key modes, UCAN chain/expiry/epoch, proxy, SSRF guard, CRL watchdog, spool, server commands | `--home` |
 | `audit export` | verified provenance report | `--format json\|jsonl\|csv`, `--since <unix\|YYYY-MM-DD\|RFC3339>`, `--session`, `--decision allow\|deny`, `--output`, `--spool-dir`, `--home` |
 | `mcp-stdio` | stdio bridge used in rewritten client configs | `--home --server <id>` (or `--proxy --worker-key --ucan [--prf]`) |
 | `mcp-call` | one-shot signed MCP call | `--home --server <id> --method tools/list\|tools/call [--tool T] [--args JSON]` |
-| `demo-server` | built-in stdio MCP server (tools: `echo`, `fetch` (no network), `delete_repo` (pretend)) | none |
+| `demo-server` | built-in stdio MCP server (tools: `echo`, `fetch` (no network), `delete_repo` (pretend), `sleep` (`ms`, max 10000)) | none |
 | `keygen`, `mint`, `revoke`, `bump-epoch`, `verify-car` | low-level capability and provenance tooling | see `wardline <cmd> --help` |
 
 ## JSON output schemas
@@ -105,6 +109,9 @@ Check names: `config`, `key.root`, `key.agent`, `key.proxy`, `agent_ucan`, `poli
 | New tool or policy edit not taking effect | `doctor` → `policy_sync` warn | restart `wardline up` |
 | `upstream '<id>' failed: failed to spawn` | `doctor` → `server.<id>` warn | fix the command or PATH in `[servers.<id>]` |
 | `init` reports `skipped ... remote (http/sse)` | remote transports are not wrapped yet | only stdio servers are wrapped |
+| `egress guard: tool arguments rejected` for a tool that must reach a local service | the tool-argument SSRF check | add `allow_arg_hosts = ["localhost:3000"]` to `[servers.<id>]`, restart `up` |
+| `upstream '<id>' failed: upstream timed out after 60s` | a slow tool hit the default budget | set `timeout_secs` in `[servers.<id>]`, restart `up` |
+| MCP entries break after `cargo clean` | `init` ran from a build directory | install wardline, re-run `init` (or `--wardline-bin PATH`) |
 | `cannot bind proxy listener` | port in use | change `[proxy] listen` / `[spool] listen` |
 | `audit export` exits 1 with `tampered > 0` | a CAR archive was modified after signing | inspect `verify_errors` per record; run `wardline verify-car <file>` |
 
