@@ -31,10 +31,10 @@ jobs:
             os: ubuntu-22.04-arm
           # Intel macOS is cross-compiled on Apple Silicon (Intel runners are being retired)
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-15
             cross: true
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
